@@ -4,6 +4,8 @@ The native provider adds automatic recall, conversation capture, and three memor
 
 ## Setup
 
+The provider requires Hermes 0.21.6 or later. The manifest declares this with `requires_hermes`, so an older Hermes skips the plugin before import. If Hermes reports that requirement, update Hermes first.
+
 agentmemory is listed in the [Hermes plugin catalog](https://hermes-agent.nousresearch.com/marketplace/agentmemory). Start AgentMemory in a separate terminal, then install the reviewed catalog entry:
 
 ```bash
@@ -61,6 +63,8 @@ Remote plaintext HTTP emits a warning unless HTTPS is required. Redirects are re
 
 ## Lifecycle and limits
 
+The names below are Hermes memory provider methods, not plugin hooks. The provider registers no plugin hooks, so `plugin.yaml` declares `provides_hooks: []` and `hermes plugins doctor` reports no unknown hooks.
+
 - `system_prompt_block` supplies static tool guidance. Recalled content enters through `prefetch` with project and identity filters.
 - `on_turn_start` records the current author in context-local state.
 - `sync_turn` captures conversation text through Hermes's serialized background worker.
@@ -69,7 +73,7 @@ Remote plaintext HTTP emits a warning unless HTTPS is required. Redirects are re
 - `on_pre_compress` returns bounded, scoped recall without changing the transcript.
 - `on_memory_write` mirrors native add and replacement content.
 
-Capture retains up to 500 user characters and 2,000 assistant characters per turn. It does not capture individual tool executions. Automatic recall and compression context exclude project-wide lessons because those records do not carry the provider's author scope.
+Capture retains up to 500 user characters and 2,000 assistant characters per turn. It does not capture individual tool executions. Automatic recall, compression context, and the native `memory_recall` and `memory_search` tools exclude project-wide lessons because those records do not carry the provider's author scope. Lesson recall needs the MCP connection described below.
 
 Native replacement evolves a record only when Hermes supplies its full `previous_content` and the provider has the exact backend ID from its own earlier write. A profile-local ownership file, keyed by endpoint, project, and identity, preserves that mapping across restarts. If another client has already evolved the record, the server rejects the conflict. Older notifications without previous-content identity save the replacement and report that the earlier record could not be superseded. Removing a native Hermes entry does not delete AgentMemory records; use an explicit AgentMemory deletion tool with verified record IDs.
 

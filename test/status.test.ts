@@ -97,6 +97,19 @@ describe("evaluateStatus", () => {
     expect(failing[0].fix).toMatch(/LLM provider/);
   });
 
+  it("judges failures by the recent window so a fixed provider clears the warning", () => {
+    const stale = { functionId: "mem::summarize", totalCalls: 25, successCount: 10, failureCount: 15, avgLatencyMs: 900 };
+    const recovered = evaluateStatus(inputs({ functionMetrics: [{ ...stale, recent: "0111111111" }] }));
+    expect(recovered.problems.filter((p) => p.code === "function-failing")).toHaveLength(0);
+    const failing = evaluateStatus(inputs({ functionMetrics: [{ ...stale, recent: "1111100000" }] }));
+    const [problem] = failing.problems.filter((p) => p.code === "function-failing");
+    expect(problem.message).toBe("mem::summarize failed 5 of the last 10 calls (50%).");
+    expect(problem.fix).toContain("/agentmemory/metrics/reset");
+    expect(renderStatusHtml(failing, "nonce")).toContain("<td>25</td><td>15</td><td>50% of the last 10</td>");
+    const lifetime = evaluateStatus(inputs({ functionMetrics: [stale] }));
+    expect(renderStatusHtml(lifetime, "nonce")).toContain("<td>25</td><td>15</td><td>60%</td>");
+  });
+
   it("escalates to error when the provider circuit breaker is open or health is critical", () => {
     expect(evaluateStatus(inputs({ circuitBreaker: { state: "open", failures: 5 } })).status).toBe("error");
     expect(codes(evaluateStatus(inputs({ circuitBreaker: { state: "open", failures: 5 } })))).toContain(
@@ -117,6 +130,62 @@ describe("evaluateStatus", () => {
     expect(problem?.fix).toMatch(/Restart agentmemory/);
   });
 
+  const idleCapture = {
+    policy: { maxAttempts: 5, retryIntervalMs: 10_000, dedupRetentionHours: 168, inboxMax: 10_000, deadMax: 1000, eventsMax: 100_000 },
+    inbox: { pending: 0, retrying: 0, dead: 0, oldestAcceptedAt: null, nextAttemptAt: null, lastError: null },
+    sinceStart: { accepted: 0, completed: 0, duplicates: 0, retried: 0, recovered: 0, deadLettered: 0, rejected: 0, pruned: 0 },
+    lastSweepAt: null,
+    lastPruneAt: null,
+    lastBootDrain: null,
+    spool: [],
+  } as unknown as NonNullable<StatusInputs["capture"]>;
+
+  it("warns when no hook has ever reached the server", () => {
+    const report = evaluateStatus(inputs({ index: { ...inputs().index, sessions: 0 }, capture: idleCapture }));
+    expect(codes(report)).toEqual(["no-hook-capture"]);
+    expect(report.status).toBe("warn");
+    const problem = report.problems[0];
+    expect(problem.message).toMatch(/No capture has been observed yet/);
+    expect(problem.fix).toMatch(/^Run one agent session/);
+    expect(problem.message).toMatch(/long-term memories only when it calls memory_save/);
+    expect(problem.fix).toMatch(/supports hooks or an agentmemory plugin/);
+    expect(problem.fix).toMatch(/--with-hooks/);
+  });
+
+  it("skips the no-hook warning while hook captures are in flight or the session count is unknown", () => {
+    const capture = idleCapture;
+    const empty = { ...inputs().index, sessions: 0 };
+    expect(codes(evaluateStatus(inputs({ index: empty, capture })))).toContain("no-hook-capture");
+    const accepted = { ...capture, sinceStart: { ...capture.sinceStart, accepted: 2 } };
+    expect(codes(evaluateStatus(inputs({ index: empty, capture: accepted })))).not.toContain("no-hook-capture");
+    const pending = { ...capture, inbox: { ...capture.inbox!, pending: 1 } };
+    expect(codes(evaluateStatus(inputs({ index: empty, capture: pending })))).not.toContain("no-hook-capture");
+    expect(codes(evaluateStatus(inputs({ index: { ...empty, sessions: null }, capture })))).not.toContain("no-hook-capture");
+  });
+
+  it("does not diagnose missing hooks when the capture check is unavailable", () => {
+    const report = evaluateStatus(inputs({ index: { ...inputs().index, sessions: 0 }, capture: null }));
+    expect(codes(report)).toContain("capture-check-unavailable");
+    expect(codes(report)).not.toContain("no-hook-capture");
+  });
+
+  it("does not diagnose missing hooks when the capture inbox could not be read", () => {
+    const capture = { ...idleCapture, inbox: null };
+    const report = evaluateStatus(inputs({ index: { ...inputs().index, sessions: 0 }, capture }));
+    expect(codes(report)).toContain("capture-check-unavailable");
+    expect(codes(report)).not.toContain("no-hook-capture");
+    expect(report.status).not.toBe("ok");
+  });
+
+  it("does not diagnose missing hooks when the capture spool could not be read", () => {
+    const spool = [{ path: "/tmp/spool/x.jsonl", records: 0, unreadable: true, stats: { dropped: 0, lastDropAt: null } }] as unknown as NonNullable<StatusInputs["capture"]>["spool"];
+    const report = evaluateStatus(inputs({ index: { ...inputs().index, sessions: 0 }, capture: { ...idleCapture, spool } }));
+    expect(codes(report)).toContain("capture-check-unavailable");
+    expect(codes(report)).not.toContain("no-hook-capture");
+    expect(report.status).not.toBe("ok");
+    expect(report.problems.find((p) => p.code === "capture-check-unavailable")?.fix).toContain("can read /tmp/spool/x.jsonl");
+  });
+
   it("notes when the index check timed out instead of claiming the index is fine", () => {
     const report = evaluateStatus(inputs({ index: { ...inputs().index, missingObservations: null, sessions: null } }));
     expect(codes(report)).toEqual(["index-check-unavailable"]);
@@ -127,6 +196,14 @@ describe("evaluateStatus", () => {
     const report = evaluateStatus(inputs({ index: { ...inputs().index, bm25Incomplete: true } }));
     expect(report.status).toBe("error");
     expect(codes(report)).toContain("bm25-rebuild-incomplete");
+  });
+
+  it("reports the failed session count and next background retry for an incomplete BM25 rebuild", () => {
+    const report = evaluateStatus(inputs({ index: { ...inputs().index, bm25Incomplete: true, bm25FailedSessions: 12, bm25NextRetryAt: "2026-11-11T10:00:30.000Z" } }));
+    const problem = report.problems.find((p) => p.code === "bm25-rebuild-incomplete");
+    expect(problem?.message).toContain("12 sessions failed to load");
+    expect(problem?.message).toContain("next retry at 2026-11-11T10:00:30.000Z");
+    expect(problem?.fix).toMatch(/retries the failed loads in the background/);
   });
 
   it("notes a pending vector backfill without raising the overall status", () => {
@@ -216,6 +293,24 @@ describe("evaluateStatus", () => {
     expect(partial.status).toBe("warn");
     expect(partial.problems[0].message).toContain("3 graph records");
     expect(codes(evaluateStatus(inputs({ graphIndex: null })))).toEqual(["graph-index-unavailable"]);
+  });
+
+  it("reports a single-scope graph index data file that nears the state worker save limit", () => {
+    const ready = { state: "ready" as const, ready: true, coverage: "complete" as const };
+    expect(evaluateStatus(inputs({ graphIndex: { ...ready, singleScopeBytes: 100 * 1024 * 1024 } })).problems).toEqual([]);
+    const growing = evaluateStatus(inputs({ graphIndex: { ...ready, singleScopeBytes: 600 * 1024 * 1024 } }));
+    expect(codes(growing)).toEqual(["graph-index-scope-limit"]);
+    expect(growing.status).toBe("warn");
+    expect(growing.problems[0].message).toContain("600 MiB");
+    const stuck = evaluateStatus(inputs({ graphIndex: { ...ready, singleScopeBytes: 1_073_666_728 } }));
+    expect(codes(stuck)).toEqual(["graph-index-scope-limit"]);
+    expect(stuck.status).toBe("error");
+    expect(stuck.problems[0].message).toContain("at or near the 1 GiB limit");
+    expect(stuck.problems[0].message).not.toContain("lost");
+    expect(stuck.problems[0].fix).toContain("graph-index migrate --allow-legacy-scan");
+    const building = evaluateStatus(inputs({ graphIndex: { state: "building", ready: false, coverage: "unknown", action: "wait", singleScopeBytes: 1_070_683_736 } }));
+    expect(codes(building)).toEqual(["graph-index-not-ready", "graph-index-scope-limit"]);
+    expect(building.status).toBe("error");
   });
 
   it("does not recommend legacy snapshot scans for an index-backed graph", () => {
@@ -571,6 +666,18 @@ describe("markLlmFunctions", () => {
 
   it("leaves every function on when an LLM provider is configured", () => {
     expect(markLlmFunctions(metrics, "llm").some((m) => m.offWithoutLlm)).toBe(false);
+  });
+});
+
+describe("vector backfill pause reason", () => {
+  it("names the reason in the fix and on the status page", () => {
+    const reason = "Vector recovery did not start for this run.";
+    const report = evaluateStatus(
+      inputs({ index: { ...inputs().index, pendingVectorBackfill: 7, vectorBackfillState: "paused", vectorBackfillReason: reason } }),
+    );
+    const [pending] = report.problems.filter((p) => p.code === "index-vector-backfill-pending");
+    expect(pending.fix).toContain(`Backfill is paused. ${reason}`);
+    expect(renderStatusHtml(report, "nonce")).toContain(`paused, retried on the next start. ${reason}`);
   });
 });
 

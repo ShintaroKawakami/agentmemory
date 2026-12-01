@@ -23,6 +23,7 @@ import {
   isGraphCompactOnBootEnabled,
   getSessionSweepStaleHours,
   getFinalizeIdleMs,
+  getAutoForgetIntervalMs,
 } from "./config.js";
 import {
   createProvider,
@@ -52,6 +53,7 @@ import {
   isBm25RebuildIncomplete,
   isMemoryIndexReady,
   rebuildKeywordIndex,
+  stopKeywordRebuildRetry,
   markKeywordRebuildPending,
   getSearchIndex,
   setVectorIndex,
@@ -60,6 +62,7 @@ import {
   setHybridRanker,
   setPendingVectorBackfillCount,
   setVectorBackfillState,
+  vectorBacklogPauseReason,
 } from "./functions/search.js";
 import { registerContextFunction } from "./functions/context.js";
 import { registerSessionIndexMaintenanceFunction } from "./functions/session-index-maintenance.js";
@@ -98,6 +101,7 @@ import { registerSignalsFunction } from "./functions/signals.js";
 import { registerCheckpointsFunction } from "./functions/checkpoints.js";
 import { registerFlowCompressFunction } from "./functions/flow-compress.js";
 import { registerMeshFunction } from "./functions/mesh.js";
+import { singleFlight } from "./functions/status.js";
 import { registerBranchAwareFunction } from "./functions/branch-aware.js";
 import { registerSentinelsFunction } from "./functions/sentinels.js";
 import { registerSketchesFunction } from "./functions/sketches.js";
@@ -584,24 +588,30 @@ async function main() {
     const hasVector = (id: string) => Boolean(vectorIndex?.has(id));
     const countRemaining = () => bm25Index.countMissingDocuments(hasVector, vectorBackfillSince, activeIds);
     setPendingVectorBackfillCount(indexPersistence.isRecoveryPaused() || supersededReleaseFailed ? countRemaining() : pending);
+    const scanIncomplete = "The keyword index rebuild did not finish, so the list of documents that need vectors is incomplete.";
     if (supersededReleaseFailed || indexPersistence.isRecoveryPaused()) {
-      setVectorBackfillState("paused");
+      setVectorBackfillState("paused", supersededReleaseFailed
+        ? "A superseded vector revision could not be released."
+        : indexPersistence.recoveryPauseReason() ?? undefined);
     } else if (vectorBackfillSince !== undefined) {
-      setVectorBackfillState(!backlogScanComplete ? "paused" : keyword.fullBackfillPending > 0 && !optedIn ? "waiting-for-opt-in" : "idle");
+      if (!backlogScanComplete) setVectorBackfillState("paused", scanIncomplete);
+      else setVectorBackfillState(keyword.fullBackfillPending > 0 && !optedIn ? "waiting-for-opt-in" : "idle");
     }
     if (keyword.fullBackfillPending > 0) {
       bootLog(optedIn
-        ? `Vector backfill has ${keyword.fullBackfillPending} additional documents beyond this start's limit; restart to resume.`
+        ? `Vector backfill has ${keyword.fullBackfillPending} additional documents beyond this start's limit; run agentmemory stop, then start it again, to resume.`
         : `Vector backfill needs ${keyword.fullBackfillPending} embeddings (set AGENTMEMORY_VECTOR_BACKFILL=all to opt in). See /agentmemory/status.`);
     }
     if (!supersededReleaseFailed && vectorBackfillSince !== undefined && backlogScanComplete && pending === 0) {
       if (!(await indexPersistence.completeBackfill(() => countRemaining() === 0))) {
         setPendingVectorBackfillCount(countRemaining());
-        setVectorBackfillState("paused");
+        setVectorBackfillState("paused", indexPersistence.recoveryPauseReason() ?? "The finished backfill could not be saved to the vector checkpoint.");
       }
     }
     if (keyword.vectorJobs.length > 0 && (!backlogScanComplete || !(await indexPersistence.beginBackfill()))) {
-      setVectorBackfillState("paused");
+      setVectorBackfillState("paused", !backlogScanComplete
+        ? scanIncomplete
+        : indexPersistence.recoveryPauseReason() ?? "The backfill could not be marked as started.");
       activeIds.clear();
       for (const job of keyword.vectorJobs) job.revision?.release();
     } else if (keyword.vectorJobs.length > 0) {
@@ -615,12 +625,17 @@ async function main() {
           const complete = result.complete && backlogScanComplete && await indexPersistence.completeBackfill(() => countRemaining() === 0);
           const remaining = countRemaining();
           setPendingVectorBackfillCount(remaining);
-          setVectorBackfillState(complete ? "idle" : "paused");
           if (result.added > 0) bootLog(`Vector index backfilled: ${result.added} entries`);
-          if (!complete) bootWarn(`Vector recovery remains incomplete (${remaining} documents pending); it resumes on the next start.`);
+          if (complete) {
+            setVectorBackfillState("idle");
+            return;
+          }
+          const reason = indexPersistence.recoveryPauseReason() ?? vectorBacklogPauseReason({ ...result, remaining }, keyword.fullBackfillPending);
+          setVectorBackfillState("paused", reason);
+          bootWarn(`Vector recovery remains incomplete (${remaining} documents pending). ${reason}`);
         })
         .catch((err) => {
-          setVectorBackfillState("paused");
+          setVectorBackfillState("paused", `The backfill run failed: ${err instanceof Error ? err.message : String(err)}`);
           console.warn(`[agentmemory] Failed to backfill vectors:`, err);
         })
         .finally(() => {
@@ -629,7 +644,7 @@ async function main() {
         });
     }
   } catch (err) {
-    setVectorBackfillState("paused");
+    setVectorBackfillState("paused", `The keyword index rebuild failed: ${err instanceof Error ? err.message : String(err)}`);
     console.warn(`[agentmemory] Failed to rebuild the BM25 index:`, err);
   }
 
@@ -641,7 +656,7 @@ async function main() {
     `Ready. ${embeddingProvider ? "Triple-stream (BM25+Vector+Graph)" : "BM25+Graph"} search active.`,
   );
   bootLog(
-    `REST API: 147 endpoints at http://localhost:${config.restPort}/agentmemory/*`,
+    `REST API: 148 endpoints at http://localhost:${config.restPort}/agentmemory/*`,
   );
   bootLog(
     `MCP surface (opt-in via \`npx @agentmemory/mcp\`): ${getAllTools().length} tools · 6 resources · 3 prompts`,
@@ -688,13 +703,17 @@ async function main() {
     setGraphCompactBootDisabled();
   }
 
-  const autoForgetIntervalMs = parseInt(process.env.AUTO_FORGET_INTERVAL_MS || "3600000", 10);
+  const autoForgetIntervalMs = getAutoForgetIntervalMs();
   const consolidationIntervalMs = getConsolidationIntervalMs();
 
   if (process.env.AUTO_FORGET_ENABLED !== "false") {
+    const runAutoForget = singleFlight(
+      () => sdk.trigger({ function_id: "mem::auto-forget", payload: { dryRun: false } }),
+      0,
+    );
     const autoForgetTimer = setInterval(async () => {
       try {
-        await sdk.trigger({ function_id: "mem::auto-forget", payload: { dryRun: false } });
+        await runAutoForget();
       } catch {}
     }, autoForgetIntervalMs);
     autoForgetTimer.unref();
@@ -810,6 +829,7 @@ async function main() {
     healthMonitor.stop();
     dedupMap.stop();
     capture.stop();
+    stopKeywordRebuildRetry();
     clearInterval(sessionFinalizeTimer);
     await settleWithin(graphIndexMigration.stop(), SHUTDOWN_FLUSH_TIMEOUT_MS);
     indexPersistence.stop();

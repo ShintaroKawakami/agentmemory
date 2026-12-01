@@ -1,6 +1,6 @@
 {
   "name": "@agentmemory/agentmemory",
-  "version": "0.9.33",
+  "version": "0.9.34",
   "description": "Persistent memory for AI coding agents, powered by iii-engine's three primitives",
   "type": "module",
   "main": "dist/index.mjs",
@@ -18,6 +18,7 @@
   },
   "scripts": {
     "build": "tsdown && node scripts/copy-assets.mjs",
+    "typecheck:hooks": "tsc --noEmit --project tsconfig.hooks.json",
     "dev": "tsx src/index.ts",
     "start": "node dist/cli.mjs",
     "start:jtt-gateway": "node dist/jtt/scoped-gateway.mjs",

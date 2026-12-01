@@ -3,7 +3,7 @@ import { DEDUP_WINDOW_MS, getDedupSkippedCount } from "../functions/dedup.js";
 import type { HttpRequest } from "@iii-dev/helpers/http";
 import { randomBytes } from "node:crypto";
 import type { Session, CompressedObservation, HookPayload, CommitLink, SessionSummary, HealthSnapshot, AuditQueryResult, AuditMigrationState, Lesson } from "../types.js";
-import { AUDIT_MIGRATION_STATE_KEY } from "../functions/audit.js";
+import { AUDIT_MIGRATION_STATE_KEY, recordAudit } from "../functions/audit.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { KV } from "../state/schema.js";
 import { isSearchLayer, type SearchLayer } from "../state/search-layer.js";
@@ -27,9 +27,11 @@ import {
   getEmbeddingProvider,
   getPendingVectorBackfillCount,
   getVectorBackfillState,
+  getVectorBackfillReason,
   getSearchIndex,
   getVectorIndex,
   isBm25RebuildIncomplete,
+  getKeywordRetryStatus,
   rankMemoryIds,
 } from "../functions/search.js";
 import {
@@ -56,6 +58,7 @@ import { getGraphCompactBootStatus } from "../functions/graph-compact-boot.js";
 import { getGraphIndexMigrationStatus } from "../state/graph-index-migration.js";
 import { GraphIndexError } from "../state/graph-retrieval-index.js";
 import { registerGraphIndexApi } from "./graph-index-api.js";
+import { normalizeRememberFields, rememberFieldsError } from "../mcp/remember-arguments.js";
 import { LESSON_SOURCE_IDS_MAX, normalizeLessonSourceIds } from "../functions/lessons.js";
 import { logger } from "../logger.js";
 import { getLiveEventsStats } from "../viewer/live-events.js";
@@ -393,6 +396,7 @@ export function createStatusReporter(sdk: IIIClient, kv: StateKV, deps: StatusRe
   return async function statusReport(options: { health?: HealthSnapshot | null; scanMaxAgeMs?: number } = {}): Promise<StatusReport> {
     const idx = getSearchIndex();
     const keywordRebuildRunning = isKeywordRebuildInProgress();
+    const keywordRetry = getKeywordRetryStatus();
     const scan = unindexedScanFor(kv);
     const cached = scan.last && options.scanMaxAgeMs !== undefined && Date.now() - scan.last.at < options.scanMaxAgeMs
       ? scan.last.value
@@ -458,9 +462,12 @@ export function createStatusReporter(sdk: IIIClient, kv: StateKV, deps: StatusRe
         missingObservations: unindexed ? unindexed.missing.length : null,
         sessions: unindexed ? unindexed.sessions : null,
         bm25Incomplete: isBm25RebuildIncomplete(),
+        bm25FailedSessions: keywordRetry.failedSessions,
+        bm25NextRetryAt: keywordRetry.nextRetryAt,
         keywordRebuildRunning,
         pendingVectorBackfill: getPendingVectorBackfillCount(),
         vectorBackfillState: getVectorBackfillState(),
+        vectorBackfillReason: getVectorBackfillReason(),
       },
       graph,
       graphIndex,
@@ -477,17 +484,21 @@ export function createStatusReporter(sdk: IIIClient, kv: StateKV, deps: StatusRe
   };
 }
 
+async function countConsolidationSummaries(kv: StateKV): Promise<number> {
+  return typeof kv.count === "function" ? kv.count(KV.summaries) : (await kv.list(KV.summaries)).length;
+}
+
 export function createConsolidationStatusReader(kv: StateKV) {
   const counts = singleFlight(async () => {
     const [summaries, memories, semantic, procedural, relations] = await Promise.all([
-      kv.list(KV.summaries).catch(() => []),
+      countConsolidationSummaries(kv).catch(() => 0),
       collectAll<import("../types.js").Memory>(kv, KV.memories).catch(() => []),
       collectAll(kv, KV.semantic).catch(() => []),
       collectAll(kv, KV.procedural).catch(() => []),
       collectAll(kv, KV.relations).catch(() => []),
     ]);
     return {
-      summaries: summaries.length,
+      summaries,
       recurringPatterns: memories.filter(
         (m) =>
           m.isLatest &&
@@ -688,6 +699,42 @@ export function registerApiTriggers(
     },
   });
 
+  sdk.registerFunction("api::metrics-reset",
+    async (req: HttpRequest<{ functionId?: unknown }>): Promise<Response> => {
+      const authErr = checkAuth(req, secret);
+      if (authErr) return authErr;
+      const raw = req.body?.functionId;
+      const functionId = raw === undefined ? undefined : asNonEmptyString(raw);
+      if (functionId === null || (functionId && functionId.length > 256)) {
+        return { status_code: 400, body: { error: "functionId must be a non-empty string" } };
+      }
+      if (!metricsStore) return { status_code: 503, body: { error: "metrics unavailable" } };
+      let outcome: { reset: string[]; failed: string[] };
+      try {
+        outcome = await metricsStore.reset(functionId);
+      } catch {
+        return { status_code: 503, body: { error: "metrics could not be listed; nothing was reset" } };
+      }
+      const { reset, failed } = outcome;
+      if (reset.length > 0 || failed.length > 0) {
+        await recordAudit(kv, "metrics_reset", "api::metrics-reset", reset, { scope: functionId ? "function" : "all", failed });
+      }
+      if (failed.length > 0) {
+        return { status_code: 503, body: { success: false, error: "some metrics could not be reset", reset, failed } };
+      }
+      return { status_code: 200, body: { success: true, reset } };
+    },
+  );
+  sdk.registerTrigger({
+    type: "http",
+    function_id: "api::metrics-reset",
+    config: {
+      api_path: "/agentmemory/metrics/reset",
+      http_method: "POST",
+      middleware_function_ids: ["middleware::api-auth"],
+    },
+  });
+
   const statusReport = createStatusReporter(sdk, kv, { metricsStore, provider });
 
   sdk.registerFunction("api::status",
@@ -730,6 +777,7 @@ export function registerApiTriggers(
         return {
           status_code: 400,
           body: {
+            status: "rejected",
             error:
               "hookType, sessionId, project, cwd, and timestamp are required strings",
           },
@@ -969,6 +1017,7 @@ export function registerApiTriggers(
             : undefined,
         token_budget: body.token_budget as number | undefined,
         agentId: bodyAgentId ?? queryAgentId,
+        callerAgentId: typeof body.callerAgentId === "string" ? body.callerAgentId : undefined,
         targetLayer: body.targetLayer ?? "all",
       };
       const result = await sdk.trigger({ function_id: "mem::search", payload: payload });
@@ -1452,10 +1501,14 @@ export function registerApiTriggers(
       const wildcardAgent = normalizedAgentId === "*";
       const explicitAgentId =
         normalizedAgentId && !wildcardAgent ? normalizedAgentId : undefined;
+      const callerAgentId =
+        typeof req.query_params?.["callerAgentId"] === "string" && req.query_params["callerAgentId"].trim()
+          ? req.query_params["callerAgentId"].trim().slice(0, 128)
+          : undefined;
       const filterAgentId = wildcardAgent
         ? undefined
         : explicitAgentId ??
-          (isAgentScopeIsolated() ? getAgentId() : undefined);
+          (isAgentScopeIsolated() ? getAgentId() : callerAgentId);
       const listQuery = parseListQuery(req.query_params);
       const time = parseTimeBounds(req.query_params);
       if ("error" in time) return { status_code: 400, body: { error: time.error } };
@@ -1717,18 +1770,20 @@ export function registerApiTriggers(
       ) {
         return { status_code: 400, body: { error: "project must be a non-empty string" } };
       }
+      const fieldError = rememberFieldsError(req.body);
+      if (fieldError) return { status_code: 400, body: { error: fieldError } };
       const result = await sdk.trigger({
         function_id: "mem::remember",
         payload: {
           content: req.body.content,
           ...(req.body.type !== undefined && { type: req.body.type }),
-          ...(req.body.concepts !== undefined && { concepts: req.body.concepts }),
-          ...(req.body.files !== undefined && { files: req.body.files }),
-          ...(req.body.ttlDays !== undefined && { ttlDays: req.body.ttlDays }),
-          ...(req.body.sourceObservationIds !== undefined && { sourceObservationIds: req.body.sourceObservationIds }),
+          ...normalizeRememberFields(req.body),
           ...(req.body.project !== undefined && { project: req.body.project }),
           ...(typeof req.body.agentId === "string" && req.body.agentId.trim()
             ? { agentId: req.body.agentId.trim() }
+            : {}),
+          ...(typeof req.body.callerAgentId === "string" && req.body.callerAgentId.trim()
+            ? { callerAgentId: req.body.callerAgentId.trim() }
             : {}),
         },
       });
@@ -1873,6 +1928,7 @@ export function registerApiTriggers(
         includeLessons?: boolean;
         targetLayer?: SearchLayer;
         agentId?: string;
+        callerAgentId?: string;
         sessionId?: string;
         source?: string;
       }>,
@@ -1883,7 +1939,7 @@ export function registerApiTriggers(
         return { status_code: 400, body: { error: "targetLayer must be one of: all, memory, observation" } };
       }
       const body = req.body ?? {};
-      for (const field of ["query", "project", "agentId", "sessionId", "source"] as const) {
+      for (const field of ["query", "project", "agentId", "callerAgentId", "sessionId", "source"] as const) {
         if (body[field] !== undefined && typeof body[field] !== "string") {
           return { status_code: 400, body: { error: `${field} must be a string` } };
         }
@@ -1927,6 +1983,7 @@ export function registerApiTriggers(
         includeLessons: req.body?.includeLessons,
         targetLayer: req.body?.targetLayer ?? "all",
         agentId: req.body?.agentId,
+        callerAgentId: req.body?.callerAgentId,
         sessionId: req.body?.sessionId,
         source: req.body?.source ?? sourceFromHeader,
       };
@@ -3832,12 +3889,17 @@ export function registerApiTriggers(
         runId?: string;
         actionIds?: string[];
         project?: string;
+        agentId?: string;
       }>,
     ): Promise<Response> => {
       const authErr = checkAuth(req, secret);
       if (authErr) return authErr;
+      const body = req.body ?? {};
       try {
-        const result = await sdk.trigger({ function_id: "mem::flow-compress", payload: req.body || {} });
+        const result = await sdk.trigger({
+          function_id: "mem::flow-compress",
+          payload: { runId: body.runId, actionIds: body.actionIds, project: body.project, agentId: body.agentId },
+        });
         return { status_code: 200, body: result };
       } catch {
         return {

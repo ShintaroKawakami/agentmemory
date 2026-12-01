@@ -48,6 +48,20 @@ describe("Worker Compose project", () => {
     },
   );
 
+  it("adds VIEWER_ALLOWED_ORIGINS to the HTTP worker CORS allowlist", () => {
+    const text = renderWorkerCompose(options({
+      workerEnvironment: { VIEWER_ALLOWED_ORIGINS: "http://localhost:4173, https://App.example/,http://localhost:3511" },
+    }));
+    expect(parse(text).containers.http.config_override.cors.allowed_origins).toEqual([
+      "http://localhost:3511",
+      "http://localhost:3513",
+      "http://127.0.0.1:3511",
+      "http://127.0.0.1:3513",
+      "http://localhost:4173",
+      "https://app.example",
+    ]);
+  });
+
   it("pins registry workers and configures the isolated engine, state and HTTP", () => {
     const text = renderWorkerCompose(options());
     expect(text).toContain("namespace: agentmemory-3511");
@@ -150,7 +164,7 @@ describe("Worker Compose project", () => {
     const { getVisibleTools } = await import("../src/mcp/tools-registry.js");
     const previous = process.env.AGENTMEMORY_TOOLS;
     process.env.AGENTMEMORY_TOOLS = app.environment.AGENTMEMORY_TOOLS;
-    try { expect(getVisibleTools()).toHaveLength(8); }
+    try { expect(getVisibleTools()).toHaveLength(9); }
     finally { if (previous === undefined) delete process.env.AGENTMEMORY_TOOLS; else process.env.AGENTMEMORY_TOOLS = previous; }
   });
 
@@ -234,6 +248,7 @@ describe("Worker Compose project", () => {
       AGENTMEMORY_VECTOR_BACKFILL_MAX: "100",
       CONSOLIDATION_DECAY_DAYS: "90",
       CONSOLIDATION_INTERVAL_MS: "900000",
+      AGENTMEMORY_REFLECT_BUDGET_MS: "900000",
       GRAPH_EXTRACTION_BATCH_SIZE: "5",
       AUTO_FORGET_ENABLED: "false",
       LESSON_DECAY_ENABLED: "false",
@@ -262,6 +277,7 @@ describe("Worker Compose project", () => {
     expect(config.loadFallbackConfig().providers).toEqual(["openai", "gemini"]);
     expect(config.getConsolidationDecayDays()).toBe(90);
     expect(config.getConsolidationIntervalMs()).toBe(900000);
+    expect(config.getReflectBudgetMs()).toBe(900000);
     expect(config.getIndexSaveIntervalMs()).toBe(45000);
     expect(config.getVectorBucketSize()).toBe(250);
     expect(config.getVectorBackfillMax()).toBe(100);
