@@ -26,6 +26,7 @@ import {
   reconcileSent,
   retainSent,
   spoolDir,
+  spoolReadDirs,
   spoolPolicy,
   spoolSummary,
   type DrainResult,
@@ -147,7 +148,7 @@ function serverSpoolTargets(restPort: number): string[] {
   const dirs = new Set<string>([spoolDir()]);
   try {
     const { AGENTMEMORY_DATA_DIR: _workerDataDir, AGENTMEMORY_CAPTURE_SPOOL_DIR: _spoolDir, ...hookEnv } = process.env;
-    dirs.add(spoolDir(hookEnv));
+    for (const dir of spoolReadDirs(hookEnv)) dirs.add(dir);
   } catch {}
   return [...dirs].map((dir) => `${url}|${dir}`);
 }
@@ -478,10 +479,11 @@ export function registerCaptureFunctions(
         rejected: acc.rejected + r.rejected,
         expired: acc.expired + r.expired,
         corrupt: acc.corrupt + r.corrupt,
+        unreadable: acc.unreadable + r.unreadable,
         remaining: acc.remaining + r.remaining,
         ...(r.error || acc.error ? { error: r.error ?? acc.error } : {}),
       }),
-      { claimed: 0, delivered: 0, duplicates: 0, rejected: 0, expired: 0, corrupt: 0, remaining: 0 },
+      { claimed: 0, delivered: 0, duplicates: 0, rejected: 0, expired: 0, corrupt: 0, unreadable: 0, remaining: 0 },
     );
     lastBootDrain = { ...total, at: new Date().toISOString() };
     return results;

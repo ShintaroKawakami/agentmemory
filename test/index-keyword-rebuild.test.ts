@@ -2,6 +2,7 @@ import { describe, it, expect, afterEach, vi } from "vitest";
 import {
   backfillVectors,
   getPendingVectorBackfillCount,
+  getKeywordRetryStatus,
   getSearchIndex,
   indexRecords,
   isBm25RebuildIncomplete,
@@ -10,8 +11,11 @@ import {
   setEmbeddingProvider,
   setIndexPersistence,
   setVectorIndex,
+  stopKeywordRebuildRetry,
 } from "../src/functions/search.js";
 import { VectorIndex } from "../src/state/vector-index.js";
+import { withKeyedLock } from "../src/state/keyed-mutex.js";
+import { supersededButLatest } from "../src/state/memory-utils.js";
 import type { CompressedObservation, EmbeddingProvider, Memory, Session } from "../src/types.js";
 
 function mockKV() {
@@ -150,10 +154,140 @@ function seedConversation(kv: { store: Map<string, Map<string, unknown>> }, id =
 
 describe("rebuildKeywordIndex", () => {
   afterEach(() => {
+    stopKeywordRebuildRetry();
     getSearchIndex().clear();
     setVectorIndex(null);
     setEmbeddingProvider(null);
     setIndexPersistence(null);
+  });
+
+  it("demotes a memory that an interrupted supersede left current", async () => {
+    const kv = mockKV();
+    const base = { type: "fact", concepts: [], files: [], sessionIds: [], strength: 5, version: 1, createdAt: "2026-09-01T00:00:00.000Z", updatedAt: "2026-09-01T00:00:00.000Z" };
+    await kv.set("mem:memories", "mem_prev", { ...base, id: "mem_prev", title: "Deploy gate", content: "Deploys wait for the smoke suite", isLatest: true });
+    await kv.set("mem:memories", "mem_next", { ...base, id: "mem_next", title: "Deploy gate", content: "Deploys wait for the acceptance suite", isLatest: true, supersedes: ["mem_prev"], version: 2 });
+
+    await rebuildKeywordIndex(kv as never);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const idx = getSearchIndex();
+    expect(idx.has("mem_next")).toBe(true);
+    expect(idx.has("mem_prev")).toBe(false);
+    expect((await kv.get<Memory>("mem:memories", "mem_prev"))?.isLatest).toBe(false);
+    expect((await kv.get<Memory>("mem:memories", "mem_next"))?.isLatest).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const audits = [...kv.store.entries()]
+      .filter(([scope]) => scope.startsWith("mem:audit"))
+      .flatMap(([, rows]) => [...rows.values()] as Array<{ operation?: string; targetIds?: string[] }>)
+      .filter((row) => row.operation === "heal");
+    expect(audits.map((row) => row.targetIds)).toEqual([["mem_prev"]]);
+  });
+
+  it("does not bring back a memory that was forgotten while the rebuild ran", async () => {
+    const kv = mockKV();
+    const base = { type: "fact", concepts: [], files: [], sessionIds: [], strength: 5, version: 1, createdAt: "2026-09-01T00:00:00.000Z", updatedAt: "2026-09-01T00:00:00.000Z" };
+    await kv.set("mem:memories", "mem_prev", { ...base, id: "mem_prev", title: "Deploy gate", content: "Deploys wait for the smoke suite", isLatest: true });
+    await kv.set("mem:memories", "mem_next", { ...base, id: "mem_next", title: "Deploy gate", content: "Deploys wait for the acceptance suite", isLatest: true, supersedes: ["mem_prev"], version: 2 });
+    const get = kv.get;
+    kv.get = (async (scope: string, key: string) => {
+      if (scope === "mem:memories" && key === "mem_prev") kv.store.get(scope)?.delete(key);
+      return get(scope, key);
+    }) as typeof kv.get;
+
+    await rebuildKeywordIndex(kv as never);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(kv.store.get("mem:memories")?.has("mem_prev")).toBe(false);
+    expect(getSearchIndex().has("mem_prev")).toBe(false);
+  });
+
+  it("waits for the remember lock before it demotes", async () => {
+    const kv = mockKV();
+    const base = { type: "fact", concepts: [], files: [], sessionIds: [], strength: 5, version: 1, createdAt: "2026-09-01T00:00:00.000Z", updatedAt: "2026-09-01T00:00:00.000Z" };
+    await kv.set("mem:memories", "mem_prev", { ...base, id: "mem_prev", title: "Deploy gate", content: "Deploys wait for the smoke suite", isLatest: true });
+    await kv.set("mem:memories", "mem_next", { ...base, id: "mem_next", title: "Deploy gate", content: "Deploys wait for the acceptance suite", isLatest: true, supersedes: ["mem_prev"], version: 2 });
+    let release!: () => void;
+    const held = withKeyedLock("mem:remember", () => new Promise<void>((resolve) => { release = resolve; }));
+
+    await rebuildKeywordIndex(kv as never);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect((await kv.get<Memory>("mem:memories", "mem_prev"))?.isLatest).toBe(true);
+
+    kv.store.get("mem:memories")!.delete("mem_prev");
+    release();
+    await held;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(kv.store.get("mem:memories")!.has("mem_prev")).toBe(false);
+  });
+
+  it("demotes every older version of a chain, in any order", async () => {
+    const kv = mockKV();
+    const base = { type: "fact", concepts: [], files: [], sessionIds: [], strength: 5, createdAt: "2026-09-01T00:00:00.000Z", updatedAt: "2026-09-01T00:00:00.000Z", isLatest: true };
+    await kv.set("mem:memories", "mem_b", { ...base, id: "mem_b", title: "Deploy gate", content: "Deploys wait for the canary suite", supersedes: ["mem_a"], version: 2 });
+    await kv.set("mem:memories", "mem_a", { ...base, id: "mem_a", title: "Deploy gate", content: "Deploys wait for the smoke suite", version: 1 });
+    await kv.set("mem:memories", "mem_c", { ...base, id: "mem_c", title: "Deploy gate", content: "Deploys wait for the acceptance suite", supersedes: ["mem_b"], version: 3 });
+
+    await rebuildKeywordIndex(kv as never);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const idx = getSearchIndex();
+    expect([idx.has("mem_a"), idx.has("mem_b"), idx.has("mem_c")]).toEqual([false, false, true]);
+    expect((await kv.get<Memory>("mem:memories", "mem_a"))?.isLatest).toBe(false);
+    expect((await kv.get<Memory>("mem:memories", "mem_b"))?.isLatest).toBe(false);
+    expect((await kv.get<Memory>("mem:memories", "mem_c"))?.isLatest).toBe(true);
+  });
+
+  it("finds a current ancestor through a version that is no longer current", () => {
+    const memory = (id: string, isLatest: boolean, supersedes?: string[]) => ({ id, isLatest, supersedes }) as Memory;
+    expect(supersededButLatest([memory("a", true), memory("b", false, ["a"]), memory("c", true, ["b"])])).toEqual([
+      { id: "a", successorId: "c" },
+    ]);
+    expect(supersededButLatest([memory("a", true), memory("b", false, ["a"])])).toEqual([]);
+    expect(supersededButLatest([memory("a", true, ["b"]), memory("b", true, ["a"])])).toEqual([]);
+  });
+
+  it("keeps both versions searchable when two memories supersede each other", async () => {
+    const kv = mockKV();
+    const base = { type: "fact", concepts: [], files: [], sessionIds: [], strength: 5, version: 1, createdAt: "2026-09-01T00:00:00.000Z", updatedAt: "2026-09-01T00:00:00.000Z", isLatest: true };
+    await kv.set("mem:memories", "mem_a", { ...base, id: "mem_a", title: "Deploy gate", content: "Deploys wait for the smoke suite", supersedes: ["mem_b"] });
+    await kv.set("mem:memories", "mem_b", { ...base, id: "mem_b", title: "Deploy gate", content: "Deploys wait for the acceptance suite", supersedes: ["mem_a"] });
+
+    await rebuildKeywordIndex(kv as never);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(getSearchIndex().has("mem_a")).toBe(true);
+    expect(getSearchIndex().has("mem_b")).toBe(true);
+  });
+
+  it("indexes the older version again when its successor is gone before the repair runs", async () => {
+    const kv = mockKV();
+    const base = { type: "fact", concepts: [], files: [], sessionIds: [], strength: 5, version: 1, createdAt: "2026-09-01T00:00:00.000Z", updatedAt: "2026-09-01T00:00:00.000Z", isLatest: true };
+    await kv.set("mem:memories", "mem_prev", { ...base, id: "mem_prev", title: "Deploy gate", content: "Deploys wait for the smoke suite" });
+    await kv.set("mem:memories", "mem_next", { ...base, id: "mem_next", title: "Deploy gate", content: "Deploys wait for the acceptance suite", supersedes: ["mem_prev"], version: 2 });
+    let release!: () => void;
+    const held = withKeyedLock("mem:remember", () => new Promise<void>((resolve) => { release = resolve; }));
+
+    await rebuildKeywordIndex(kv as never);
+    expect(getSearchIndex().has("mem_prev")).toBe(false);
+    kv.store.get("mem:memories")!.delete("mem_next");
+    release();
+    await held;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect((await kv.get<Memory>("mem:memories", "mem_prev"))?.isLatest).toBe(true);
+    expect(getSearchIndex().has("mem_prev")).toBe(true);
+  });
+
+  it("still indexes when a stored memory has a malformed supersedes field", async () => {
+    const kv = mockKV();
+    const base = { type: "fact", concepts: [], files: [], sessionIds: [], strength: 5, version: 1, createdAt: "2026-09-01T00:00:00.000Z", updatedAt: "2026-09-01T00:00:00.000Z", isLatest: true };
+    await kv.set("mem:memories", "mem_bad", { ...base, id: "mem_bad", title: "Restored note", content: "Restored from an old export", supersedes: { id: "mem_gone" } });
+    await kv.set("mem:memories", "mem_ok", { ...base, id: "mem_ok", title: "Deploy gate", content: "Deploys wait for the smoke suite" });
+
+    await rebuildKeywordIndex(kv as never);
+
+    expect(getSearchIndex().has("mem_bad")).toBe(true);
+    expect(getSearchIndex().has("mem_ok")).toBe(true);
   });
 
   it("rebuilds BM25 from stored observations and latest memories, quickly", async () => {
@@ -256,7 +390,10 @@ describe("rebuildKeywordIndex", () => {
         },
       };
 
-      const promise = rebuildKeywordIndex(failingKv as never);
+      const promise = rebuildKeywordIndex(failingKv as never).then((result) => {
+        stopKeywordRebuildRetry();
+        return result;
+      });
       await vi.advanceTimersByTimeAsync(120_000);
       const result = await promise;
 
@@ -317,6 +454,7 @@ describe("rebuildKeywordIndex", () => {
       const started = performance.now();
       let finishedAt = 0;
       const promise = rebuildKeywordIndex(failingKv as never).then((result) => {
+        stopKeywordRebuildRetry();
         finishedAt = performance.now();
         return result;
       });
@@ -446,6 +584,321 @@ describe("rebuildKeywordIndex", () => {
 
     await rebuildKeywordIndex(kv as never);
     expect(getSearchIndex().search("vermilion otter beacons").map((r) => r.obsId)).toEqual([id]);
+  });
+});
+
+describe("keyword rebuild background retry", () => {
+  afterEach(() => {
+    stopKeywordRebuildRetry();
+    vi.useRealTimers();
+    getSearchIndex().clear();
+    setIndexPersistence(null);
+  });
+
+  function flakySessions(kv: ReturnType<typeof mockKV>, failing: Map<string, number>) {
+    const calls = new Map<string, number>();
+    return {
+      calls,
+      kv: {
+        ...kv,
+        list: async <T>(scope: string): Promise<T[]> => {
+          calls.set(scope, (calls.get(scope) ?? 0) + 1);
+          const left = failing.get(scope) ?? 0;
+          if (left > 0) {
+            failing.set(scope, left - 1);
+            throw new Error("invocation timed out");
+          }
+          return kv.list<T>(scope);
+        },
+      },
+    };
+  }
+
+  it("retries only the failed sessions with backoff and clears the incomplete flag", async () => {
+    vi.useFakeTimers();
+    const kv = mockKV();
+    seed(kv, 3, 2, () => "2026-09-01T00:00:00.000Z");
+    const failing = new Map([["mem:obs:ses_1", 2], ["mem:obs:ses_2", 1]]);
+    const flaky = flakySessions(kv, failing);
+    let saves = 0;
+    setIndexPersistence({ scheduleSave: () => void saves++, save: async () => {} });
+
+    await rebuildKeywordIndex(flaky.kv as never);
+    const idx = getSearchIndex();
+    expect(isBm25RebuildIncomplete()).toBe(true);
+    expect(idx.has("obs_0")).toBe(true);
+    expect(idx.has("obs_2")).toBe(false);
+    expect(idx.has("obs_4")).toBe(false);
+    const first = getKeywordRetryStatus();
+    expect(first.failedSessions).toBe(2);
+    expect(Date.parse(first.nextRetryAt!) - Date.now()).toBe(30_000);
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(idx.has("obs_4")).toBe(true);
+    expect(idx.has("obs_2")).toBe(false);
+    const second = getKeywordRetryStatus();
+    expect(second.failedSessions).toBe(1);
+    expect(second.attempts).toBe(1);
+    expect(Date.parse(second.nextRetryAt!) - Date.now()).toBe(60_000);
+    expect(isBm25RebuildIncomplete()).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(idx.has("obs_2")).toBe(true);
+    expect(idx.has("obs_3")).toBe(true);
+    expect(isBm25RebuildIncomplete()).toBe(false);
+    expect(getKeywordRetryStatus()).toMatchObject({ failedSessions: 0, nextRetryAt: null, attempts: 0 });
+    expect(saves).toBeGreaterThan(0);
+    expect(flaky.calls.get("mem:obs:ses_0")).toBe(1);
+    expect(flaky.calls.get("mem:obs:ses_1")).toBe(3);
+    expect(flaky.calls.get("mem:obs:ses_2")).toBe(2);
+
+    await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
+    expect(flaky.calls.get("mem:obs:ses_1")).toBe(3);
+  });
+
+  it("caps the backoff delay", async () => {
+    vi.useFakeTimers();
+    const kv = mockKV();
+    seed(kv, 1, 2, () => "2026-09-01T00:00:00.000Z");
+    const flaky = flakySessions(kv, new Map([["mem:obs:ses_0", 100]]));
+
+    await rebuildKeywordIndex(flaky.kv as never);
+    await vi.advanceTimersByTimeAsync(6 * 60 * 60_000);
+
+    const status = getKeywordRetryStatus();
+    expect(status.failedSessions).toBe(1);
+    expect(Date.parse(status.nextRetryAt!) - Date.now()).toBeLessThanOrEqual(30 * 60_000);
+    expect(isBm25RebuildIncomplete()).toBe(true);
+  });
+
+  it("loads a failed session through paged reads when the store supports them", async () => {
+    vi.useFakeTimers();
+    const kv = mockKV();
+    seed(kv, 2, 3, () => "2026-09-01T00:00:00.000Z");
+    const pageSizes: number[] = [];
+    const pagedKv = {
+      ...kv,
+      list: async <T>(scope: string): Promise<T[]> => {
+        if (scope === "mem:obs:ses_1") throw new Error("frame too large");
+        return kv.list<T>(scope);
+      },
+      iterate: async function* <T>(scope: string, opts: { pageSize?: number } = {}): AsyncGenerator<T[]> {
+        pageSizes.push(opts.pageSize ?? 0);
+        const values = await kv.list<T>(scope);
+        for (let i = 0; i < values.length; i += opts.pageSize ?? 200) yield values.slice(i, i + (opts.pageSize ?? 200));
+      },
+    };
+
+    await rebuildKeywordIndex(pagedKv as never);
+    expect(getKeywordRetryStatus().failedSessions).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(getSearchIndex().has("obs_5")).toBe(true);
+    expect(isBm25RebuildIncomplete()).toBe(false);
+    expect(pageSizes).toContain(200);
+  });
+
+  it("never runs two retries at once", async () => {
+    vi.useFakeTimers();
+    const kv = mockKV();
+    seed(kv, 2, 2, () => "2026-09-01T00:00:00.000Z");
+    let calls = 0;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let release: (() => void) | null = null;
+    const slowKv = {
+      ...kv,
+      list: async <T>(scope: string): Promise<T[]> => {
+        if (scope !== "mem:obs:ses_1") return kv.list<T>(scope);
+        calls++;
+        if (calls === 1) throw new Error("invocation timed out");
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise<void>((resolve) => { release = resolve; });
+        inFlight--;
+        return kv.list<T>(scope);
+      },
+    };
+
+    await rebuildKeywordIndex(slowKv as never);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(getKeywordRetryStatus()).toMatchObject({ running: true, nextRetryAt: null });
+    await vi.advanceTimersByTimeAsync(12 * 60 * 60_000);
+    expect(calls).toBe(2);
+    expect(maxInFlight).toBe(1);
+
+    release!();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(isBm25RebuildIncomplete()).toBe(false);
+    expect(getSearchIndex().has("obs_2")).toBe(true);
+    expect(getKeywordRetryStatus().running).toBe(false);
+  });
+
+  it("keeps the retry page size at the minimum after many attempts", async () => {
+    vi.useFakeTimers();
+    const kv = mockKV();
+    seed(kv, 2, 2, () => "2026-09-01T00:00:00.000Z");
+    const pageSizes: number[] = [];
+    const pagedKv = {
+      ...kv,
+      list: async <T>(scope: string): Promise<T[]> => {
+        if (scope === "mem:obs:ses_1") throw new Error("invocation timed out");
+        return kv.list<T>(scope);
+      },
+      iterate: async function* <T>(scope: string, opts: { pageSize?: number } = {}): AsyncGenerator<T[]> {
+        if (scope === "mem:obs:ses_1") {
+          pageSizes.push(opts.pageSize ?? 0);
+          throw new Error("invocation timed out");
+        }
+        yield await kv.list<T>(scope);
+      },
+    };
+
+    await rebuildKeywordIndex(pagedKv as never);
+    await vi.advanceTimersByTimeAsync(48 * 60 * 60_000);
+
+    expect(pageSizes.length).toBeGreaterThan(34);
+    expect(pageSizes.slice(0, 4)).toEqual([200, 100, 50, 25]);
+    expect(pageSizes.slice(3).every((size) => size === 25)).toBe(true);
+  });
+
+  it("reads the session list through paged reads on retry", async () => {
+    vi.useFakeTimers();
+    const kv = mockKV();
+    seed(kv, 2, 2, () => "2026-09-01T00:00:00.000Z");
+    let down = true;
+    const iterated: string[] = [];
+    const pagedKv = {
+      ...kv,
+      list: async <T>(scope: string): Promise<T[]> => {
+        if (scope === "mem:sessions") throw new Error("frame too large");
+        return kv.list<T>(scope);
+      },
+      iterate: async function* <T>(scope: string): AsyncGenerator<T[]> {
+        iterated.push(scope);
+        if (down && scope === "mem:sessions") throw new Error("frame too large");
+        yield await kv.list<T>(scope);
+      },
+    };
+
+    await rebuildKeywordIndex(pagedKv as never);
+    expect(getKeywordRetryStatus().sessionListPending).toBe(true);
+
+    down = false;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(iterated.filter((scope) => scope === "mem:sessions").length).toBeGreaterThan(1);
+    expect(getSearchIndex().has("obs_3")).toBe(true);
+    expect(isBm25RebuildIncomplete()).toBe(false);
+  });
+
+  it("lets a new rebuild schedule its retry while an older retry is still running", async () => {
+    vi.useFakeTimers();
+    const kv = mockKV();
+    seed(kv, 2, 2, () => "2026-09-01T00:00:00.000Z");
+    let calls = 0;
+    let release: (() => void) | null = null;
+    const slowKv = {
+      ...kv,
+      list: async <T>(scope: string): Promise<T[]> => {
+        if (scope !== "mem:obs:ses_1") return kv.list<T>(scope);
+        calls++;
+        if (calls === 1 || calls === 3) throw new Error("invocation timed out");
+        if (calls === 2) await new Promise<void>((resolve) => { release = resolve; });
+        return kv.list<T>(scope);
+      },
+    };
+
+    await rebuildKeywordIndex(slowKv as never);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(getKeywordRetryStatus().running).toBe(true);
+
+    await rebuildKeywordIndex(slowKv as never);
+    expect(getKeywordRetryStatus()).toMatchObject({ failedSessions: 1, running: false });
+    expect(getKeywordRetryStatus().nextRetryAt).not.toBeNull();
+
+    release!();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getKeywordRetryStatus().failedSessions).toBe(1);
+    expect(isBm25RebuildIncomplete()).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(calls).toBe(4);
+    expect(getSearchIndex().has("obs_2")).toBe(true);
+    expect(isBm25RebuildIncomplete()).toBe(false);
+  });
+
+  it("drops a pending retry when a new full rebuild starts or on shutdown", async () => {
+    vi.useFakeTimers();
+    const kv = mockKV();
+    seed(kv, 2, 2, () => "2026-09-01T00:00:00.000Z");
+    const flaky = flakySessions(kv, new Map([["mem:obs:ses_1", 1]]));
+
+    await rebuildKeywordIndex(flaky.kv as never);
+    expect(getKeywordRetryStatus().failedSessions).toBe(1);
+    await rebuildKeywordIndex(flaky.kv as never);
+    expect(isBm25RebuildIncomplete()).toBe(false);
+    expect(getKeywordRetryStatus()).toMatchObject({ failedSessions: 0, nextRetryAt: null });
+
+    flaky.calls.clear();
+    const failing = new Map([["mem:obs:ses_1", 1]]);
+    const again = flakySessions(kv, failing);
+    await rebuildKeywordIndex(again.kv as never);
+    expect(getKeywordRetryStatus().nextRetryAt).not.toBeNull();
+    stopKeywordRebuildRetry();
+    expect(getKeywordRetryStatus().nextRetryAt).toBeNull();
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    expect(again.calls.get("mem:obs:ses_1")).toBe(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("retries the memories and session listings when they failed at boot", async () => {
+    vi.useFakeTimers();
+    const kv = mockKV();
+    seed(kv, 2, 2, () => "2026-09-01T00:00:00.000Z");
+    let down = true;
+    const downKv = {
+      ...kv,
+      list: async <T>(scope: string): Promise<T[]> => {
+        if (down && (scope === "mem:sessions" || scope === "mem:memories")) throw new Error("frame too large");
+        return kv.list<T>(scope);
+      },
+    };
+
+    await rebuildKeywordIndex(downKv as never);
+    expect(getSearchIndex().size).toBe(0);
+    expect(isMemoryIndexReady()).toBe(false);
+    expect(getKeywordRetryStatus()).toMatchObject({ sessionListPending: true, memoriesPending: true });
+
+    down = false;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(getSearchIndex().has("mem_1")).toBe(true);
+    expect(getSearchIndex().has("obs_3")).toBe(true);
+    expect(isMemoryIndexReady()).toBe(true);
+    expect(isBm25RebuildIncomplete()).toBe(false);
+  });
+
+  it("leaves an interrupted supersede out of the index when the memories listing is retried", async () => {
+    vi.useFakeTimers();
+    const kv = mockKV();
+    const base = { type: "fact", concepts: [], files: [], sessionIds: [], strength: 5, createdAt: "2026-09-01T00:00:00.000Z", updatedAt: "2026-09-01T00:00:00.000Z", isLatest: true };
+    await kv.set("mem:memories", "mem_prev", { ...base, id: "mem_prev", title: "Deploy gate", content: "Deploys wait for the smoke suite", version: 1 });
+    await kv.set("mem:memories", "mem_next", { ...base, id: "mem_next", title: "Deploy gate", content: "Deploys wait for the acceptance suite", supersedes: ["mem_prev"], version: 2 });
+    let down = true;
+    const downKv = {
+      ...kv,
+      list: async <T>(scope: string): Promise<T[]> => {
+        if (down && scope === "mem:memories") throw new Error("frame too large");
+        return kv.list<T>(scope);
+      },
+    };
+
+    await rebuildKeywordIndex(downKv as never);
+    down = false;
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    expect(getSearchIndex().has("mem_next")).toBe(true);
+    expect(getSearchIndex().has("mem_prev")).toBe(false);
+    expect((await kv.get<Memory>("mem:memories", "mem_prev"))?.isLatest).toBe(false);
   });
 });
 
