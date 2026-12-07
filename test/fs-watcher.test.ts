@@ -1,18 +1,44 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, unlinkSync } from "node:fs";
+import { describe, it, expect, assert, beforeEach, afterEach, vi } from "vitest";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync, mkdirSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FilesystemWatcher, configFromEnv } from "../integrations/filesystem-watcher/watcher.mjs";
 
 function tempDir(): string {
-  return mkdtempSync(join(tmpdir(), "fs-watch-"));
+  return mkdtempSync(join(realpathSync(tmpdir()), "fs-watch-"));
 }
 
 function wait(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-describe("FilesystemWatcher", { retry: 2 }, () => {
+const FILE_EVENT_TIMEOUT_MS = 1500;
+const WATCH_REGISTRATION_TIMEOUT_MS = 3000;
+
+async function startRegisteredWatcher(watcher: FilesystemWatcher, root: string): Promise<void> {
+  // On macOS, fs.watch can return before it starts delivering events.
+  // Fresh .lock files avoid coalescing writes to the same probe and don't
+  // produce observations. Only a native event for a probe releases the test.
+  watcher.start();
+  const handle = watcher.watchers[0];
+  let registered = false;
+  let probe = 0;
+  const onChange = (_event: string, filename: string | null) => {
+    if (filename?.startsWith("watch-ready-")) registered = true;
+  };
+
+  handle.on("change", onChange);
+  try {
+    await vi.waitFor(() => {
+      if (!registered) writeFileSync(join(root, `watch-ready-${probe++}.lock`), ".");
+      expect(registered, "native watcher should deliver the readiness event").toBe(true);
+    }, { timeout: WATCH_REGISTRATION_TIMEOUT_MS, interval: 25 });
+  } finally {
+    handle.off("change", onChange);
+  }
+}
+
+describe("FilesystemWatcher", () => {
   let root: string;
   const originalFetch = globalThis.fetch;
   let captured: Array<{ url: string; body: unknown; headers: Record<string, string> }>;
@@ -40,18 +66,27 @@ describe("FilesystemWatcher", { retry: 2 }, () => {
     } catch {}
   });
 
+  function waitForObservation(filename: string) {
+    return vi.waitFor(() => {
+      expect(captured.length).toBeGreaterThanOrEqual(1);
+      const observation = captured.find(({ body }) =>
+        (body as { data: { files: string[] } }).data.files.includes(filename),
+      );
+      assert.isDefined(observation, `expected an observation for ${filename}`);
+      return observation;
+    }, { timeout: FILE_EVENT_TIMEOUT_MS });
+  }
+
   it("emits a post_tool_use observation with HookPayload shape on write", async () => {
     const w = new FilesystemWatcher({
       roots: [root],
       baseUrl: "http://localhost:3111",
       logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
     });
-    w.start();
     try {
+      await startRegisteredWatcher(w, root);
       writeFileSync(join(root, "notes.md"), "hello world\n");
-      await wait(1500);
-      expect(captured.length).toBeGreaterThanOrEqual(1);
-      const obs = captured[captured.length - 1];
+      const obs = await waitForObservation("notes.md");
       expect(obs.url).toBe("http://localhost:3111/agentmemory/observe");
       const body = obs.body as {
         hookType: string;
@@ -84,14 +119,15 @@ describe("FilesystemWatcher", { retry: 2 }, () => {
       baseUrl: "http://localhost:3111",
       logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
     });
-    w.start();
     try {
+      await startRegisteredWatcher(w, root);
       unlinkSync(join(root, "old.md"));
-      await wait(1500);
-      const deletes = captured.filter(
-        (c) => (c.body as { data: { changeKind: string } }).data?.changeKind === "file_delete",
-      );
-      expect(deletes.length).toBeGreaterThanOrEqual(1);
+      await vi.waitFor(() => {
+        const deletes = captured.filter(
+          (c) => (c.body as { data: { changeKind: string } }).data?.changeKind === "file_delete",
+        );
+        expect(deletes.length).toBeGreaterThanOrEqual(1);
+      }, { timeout: FILE_EVENT_TIMEOUT_MS });
     } finally {
       w.stop();
     }
@@ -128,10 +164,10 @@ describe("FilesystemWatcher", { retry: 2 }, () => {
       baseUrl: "http://localhost:3111",
       logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
     });
-    w.start();
     try {
+      await startRegisteredWatcher(w, root);
       writeFileSync(join(root, "node_modules", "ignored.js"), "x");
-      await wait(1500);
+      await wait(FILE_EVENT_TIMEOUT_MS);
       const matches = captured.filter((c) =>
         (c.body as { data: { files: string[] } }).data?.files?.some((f) => f.includes("ignored.js")),
       );
@@ -148,12 +184,10 @@ describe("FilesystemWatcher", { retry: 2 }, () => {
       secret: "shhh",
       logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
     });
-    w.start();
     try {
+      await startRegisteredWatcher(w, root);
       writeFileSync(join(root, "secret.md"), "bearer test\n");
-      await wait(1500);
-      expect(captured.length).toBeGreaterThanOrEqual(1);
-      const headers = captured[captured.length - 1].headers as Record<string, string>;
+      const { headers } = await waitForObservation("secret.md");
       expect(headers.authorization).toBe("Bearer shhh");
     } finally {
       w.stop();
@@ -349,8 +383,8 @@ describe("FilesystemWatcher", { retry: 2 }, () => {
       baseUrl: "http://localhost:3111",
       logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
     });
-    w.start();
     try {
+      await startRegisteredWatcher(w, root);
       const target = join(root, "burst.md");
       writeFileSync(target, "1\n");
       writeFileSync(target, "2\n");
