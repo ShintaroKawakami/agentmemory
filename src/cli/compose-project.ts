@@ -58,7 +58,8 @@ const AGENTMEMORY_WORKER_ENV_ALLOWLIST = new Set([
   "OPENAI_EMBEDDING_MODEL", "OPENAI_EMBEDDING_DIMENSIONS", "ANTHROPIC_API_KEY",
   "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL", "GEMINI_API_KEY", "GEMINI_MODEL",
   "GOOGLE_API_KEY", "VOYAGE_API_KEY", "VOYAGE_MODEL", "COHERE_API_KEY",
-  "COHERE_MODEL", "OPENROUTER_API_KEY", "OPENROUTER_MODEL", "MINIMAX_API_KEY",
+  "COHERE_MODEL", "OPENROUTER_API_KEY", "OPENROUTER_MODEL", "OPENROUTER_RETRY_INCOMPLETE",
+  "OPENROUTER_REASONING_EFFORT", "MINIMAX_API_KEY",
   "MINIMAX_MODEL", "OLLAMA_HOST", "LLM_PROVIDER", "BM25_WEIGHT", "VECTOR_WEIGHT",
   "MAX_TOKENS", "TOKEN_BUDGET", "MAX_OBS_PER_SESSION", "CONSOLIDATION_ENABLED",
   "GRAPH_EXTRACTION_ENABLED", "AGENTMEMORY_AUTO_COMPRESS", "AGENTMEMORY_INJECT_CONTEXT",
@@ -78,7 +79,7 @@ const AGENTMEMORY_WORKER_ENV_ALLOWLIST = new Set([
   "AGENTMEMORY_CAPTURE_INBOX_MAX", "AGENTMEMORY_CAPTURE_DEAD_MAX", "AGENTMEMORY_CAPTURE_EVENTS_MAX",
   "AGENTMEMORY_CAPTURE_SPOOL", "AGENTMEMORY_CAPTURE_SPOOL_DIR",
   "AGENTMEMORY_CAPTURE_SPOOL_MAX_BYTES", "AGENTMEMORY_CAPTURE_SPOOL_MAX_AGE_HOURS",
-  "AGENTMEMORY_IMPORT_ROOT", "AGENTMEMORY_EXPORT_ROOT", "AGENTMEMORY_GRAPH_WEIGHT",
+  "AGENTMEMORY_IMPORT_ROOT", "AGENTMEMORY_EXPORT_ROOT", "AGENTMEMORY_GRAPH_WEIGHT", "AGENTMEMORY_GRAPH_BUDGET_MS",
   "SUMMARIZE_CHUNK_SIZE", "SUMMARIZE_CHUNK_CONCURRENCY", "AGENTMEMORY_SUMMARY_TIMEOUT_MS", "AGENTMEMORY_COMPRESS_TIMEOUT_MS",
   "CONSOLIDATION_DECAY_DAYS",
   "CONSOLIDATION_INTERVAL_MS", "AGENTMEMORY_CONSOLIDATION_COOLDOWN_MS",
@@ -239,6 +240,40 @@ function ensureEngineTraceStorageConfig(configDir: string, dataDir: string): voi
   chmodSync(configFile, 0o600);
 }
 
+function stripEnvInlineComment(line: string): string {
+  const match = line.match(/^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=/);
+  if (!match) return line;
+  const equals = line.indexOf("=");
+  const rawValue = line.slice(equals + 1);
+  const leading = rawValue.match(/^\s*/)![0];
+  const value = rawValue.slice(leading.length);
+  const quote = value[0] === "'" || value[0] === '"' ? value[0] : "";
+  let kept = value;
+  if (quote) {
+    for (let index = 1; index < value.length; index++) {
+      if (value[index] !== quote) continue;
+      if (quote === '"') {
+        let slashes = 0;
+        for (let cursor = index - 1; cursor >= 0 && value[cursor] === "\\"; cursor--) slashes++;
+        if (slashes % 2 === 1) continue;
+      }
+      if (/^\s*(?:#.*)?$/.test(value.slice(index + 1))) {
+        kept = value.slice(0, index + 1);
+        break;
+      }
+    }
+  } else {
+    if (leading.length > 0 && value.startsWith("#")) {
+      kept = "";
+    } else {
+      const comment = value.search(/\s#/);
+      if (comment !== -1) kept = value.slice(0, comment);
+      kept = kept.trimEnd();
+    }
+  }
+  return kept ? `${line.slice(0, equals + 1)}${leading}${kept}` : line.slice(0, equals + 1);
+}
+
 export interface ComposeProjectOptions {
   ports: EngineRuntimePorts;
   dataDir: string;
@@ -257,6 +292,7 @@ export interface ComposeProjectOptions {
   linux?: boolean;
   disableRestartPolicy?: boolean;
   windows?: boolean;
+  legacySpoolDir?: string;
 }
 
 function corsAllowedOrigins(restPort: number, viewerPort: number, env: NodeJS.ProcessEnv): string[] {
@@ -269,11 +305,17 @@ function corsAllowedOrigins(restPort: number, viewerPort: number, env: NodeJS.Pr
   ])];
 }
 
+function assertAbsoluteDataDir(dataDir: string, windows: boolean): void {
+  if (windows ? win32.isAbsolute(dataDir) : isAbsolute(dataDir)) return;
+  throw new Error(`The agentmemory data directory must be an absolute path so the engine state store does not depend on the working directory; got ${JSON.stringify(dataDir)}.`);
+}
+
 export function renderWorkerCompose(options: ComposeProjectOptions): string {
   const { restPort, viewerPort, enginePort } = options.ports;
   const paths = composeProjectPaths(options.dataDir);
   const namespace = composeNamespace(restPort);
   const windows = options.windows ?? process.platform === "win32";
+  assertAbsoluteDataDir(options.dataDir, windows);
   const workerBinDir = options.workerBinDir
     ? options.workerBinDirIsAbsolute
       ? (windows ? win32.resolve(options.workerBinDir) : resolve(options.workerBinDir))
@@ -387,6 +429,7 @@ export function renderWorkerCompose(options: ComposeProjectOptions): string {
     `      PATH: ${yamlString(windows ? windowsWorkerPath(options.nodeBin, options.workerEnvironment?.PATH ?? process.env.PATH) : `${dirname(options.nodeBin)}:/usr/local/bin:/usr/bin:/bin`)}`,
     `      AGENTMEMORY_DATA_DIR: ${yamlString(options.dataDir)}`,
     `      AGENTMEMORY_RUNTIME_DIR: ${yamlString(options.dataDir)}`,
+    ...(options.legacySpoolDir ? [`      AGENTMEMORY_LEGACY_CAPTURE_SPOOL_DIR__: ${yamlString(options.legacySpoolDir)}`] : []),
     ...(filteredEnvFile ? [`      AGENTMEMORY_ENV_FILE: ${yamlString(filteredEnvFile)}`] : []),
     ...(options.stateBackend?.kind === "redis" && options.redisUrl ? [`      AGENTMEMORY_REDIS_URL: ${yamlString(options.redisUrl)}`, "      AGENTMEMORY_STATE_BACKEND: 'redis'"] : []),
     `      III_ENGINE_PORT: ${yamlString(String(enginePort))}`,
@@ -400,6 +443,7 @@ export function renderWorkerCompose(options: ComposeProjectOptions): string {
 }
 
 export function writeWorkerCompose(options: ComposeProjectOptions): { file: string; stateDir: string; logFile: string; text: string } {
+  assertAbsoluteDataDir(options.dataDir, options.windows ?? process.platform === "win32");
   const paths = composeProjectPaths(options.dataDir);
   mkdirSync(paths.directory, { recursive: true, mode: 0o700 });
   mkdirSync(paths.configDir, { recursive: true, mode: 0o700 });
@@ -431,7 +475,7 @@ export function writeWorkerCompose(options: ComposeProjectOptions): { file: stri
     const entries = readFileSync(options.envFile, "utf8").split(/\r?\n/).filter((line) => {
       const match = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/);
       return !match || !COMPOSE_RESERVED_ENV.has(match[1]!);
-    });
+    }).map(stripEnvInlineComment);
     writeFileSync(filteredPath, `${entries.join("\n")}\n`, { encoding: "utf8", mode: 0o600 });
     chmodSync(filteredPath, 0o600);
   }
