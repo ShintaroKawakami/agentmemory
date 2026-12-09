@@ -7022,6 +7022,14 @@
             }
           },
           {
+            "name": "handoffProject",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "includeOrphans",
             "in": "query",
             "required": false,
@@ -7101,6 +7109,16 @@
               "application/json": {
                 "schema": {
                   "description": "JSON result. Its shape follows the function the endpoint calls."
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             }
