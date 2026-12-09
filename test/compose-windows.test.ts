@@ -9,10 +9,10 @@ import { ownedComposeProject, sameComposeFile } from "../src/cli/compose-control
 const root = mkdtempSync(join(tmpdir(), "compose-win-"));
 const options = (overrides: Record<string, unknown> = {}) => ({
   ports: { restPort: 3511, viewerPort: 3513, enginePort: 49534 },
-  dataDir: join(root, "data"),
-  projectRoot: join(root, "pkg"),
+  dataDir: "C:\\agentmemory\\data",
+  projectRoot: "C:\\agentmemory\\pkg",
   nodeBin: "C:\\Program Files\\nodejs\\node.exe",
-  homeDir: join(root, "home"),
+  homeDir: "C:\\Users\\u",
   startupTimeoutMs: 300_000,
   windows: true,
   ...overrides,
@@ -30,7 +30,7 @@ describe("Windows Worker Compose render", () => {
     expect(agent.scripts!.run).toBe("node.exe dist/index.mjs");
     expect(agent.environment!.PATH).toBe("C:\\Program Files\\nodejs;C:\\Windows\\system32;C:\\Program Files\\Git\\cmd");
     expect(agent.environment!.NoDefaultCurrentDirectoryInExePath).toBe("1");
-    expect(agent.worker).toBe(`path://${join(root, "pkg")}`);
+    expect(agent.worker).toBe("path://C:\\agentmemory\\pkg");
     for (const name of ["state", "http", "agentmemory"]) {
       expect(parsed.containers[name]!.scripts?.run ?? "").not.toContain('"');
     }
@@ -60,7 +60,7 @@ describe("Windows Worker Compose render", () => {
   });
 
   it("keeps the POSIX render unchanged", () => {
-    const posix = renderWorkerCompose(options({ windows: false, nodeBin: "/opt/node/bin/node" }));
+    const posix = renderWorkerCompose(options({ windows: false, nodeBin: "/opt/node/bin/node", dataDir: join(root, "data"), projectRoot: join(root, "pkg"), homeDir: join(root, "home") }));
     const parsed = parse(posix) as { containers: Record<string, { scripts?: { run: string }; environment?: Record<string, string> }> };
     expect(parsed.containers.agentmemory!.scripts!.run).toBe("'/opt/node/bin/node' 'dist/index.mjs'");
     expect(parsed.containers.agentmemory!.environment!.PATH).toBe("/opt/node/bin:/usr/local/bin:/usr/bin:/bin");
