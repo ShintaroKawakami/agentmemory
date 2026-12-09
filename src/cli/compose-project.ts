@@ -1,9 +1,10 @@
 import { chmodSync, existsSync, readFileSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve, win32 } from "node:path";
+import { dirname, isAbsolute, join, posix, resolve, win32 } from "node:path";
 import { parse, stringify } from "yaml";
 import { MAX_STARTUP_TIMEOUT_MS } from "./readiness.js";
 import { getStateSaveIntervalMs } from "../config.js";
 import { parseOriginList } from "../auth.js";
+import { isFullyQualifiedWindowsPath } from "../cli-data-dir.js";
 
 export interface EngineRuntimePorts {
   restPort: number;
@@ -305,8 +306,17 @@ function corsAllowedOrigins(restPort: number, viewerPort: number, env: NodeJS.Pr
   ])];
 }
 
+// [2026-12-09][fix] A Windows engine resolves a rooted path without a drive
+// (\agentmemory) or a drive-relative one (C:agentmemory) against the current
+// drive or directory, so only drive and UNC paths count as absolute there. A
+// Windows file rendered on another host keeps that host's absolute paths.
+function windowsDataDirIsAbsolute(dataDir: string): boolean {
+  if (isFullyQualifiedWindowsPath(dataDir)) return true;
+  return process.platform !== "win32" && posix.isAbsolute(dataDir);
+}
+
 function assertAbsoluteDataDir(dataDir: string, windows: boolean): void {
-  if (windows ? win32.isAbsolute(dataDir) : isAbsolute(dataDir)) return;
+  if (windows ? windowsDataDirIsAbsolute(dataDir) : isAbsolute(dataDir)) return;
   throw new Error(`The agentmemory data directory must be an absolute path so the engine state store does not depend on the working directory; got ${JSON.stringify(dataDir)}.`);
 }
 

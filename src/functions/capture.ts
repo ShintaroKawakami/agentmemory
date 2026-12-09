@@ -17,7 +17,7 @@ import {
   type CompletedEvent,
 } from "../capture/event-record.js";
 import { restoreIndexEntries } from "./observe.js";
-import { claimBackfillPrompt, isBackfillPrompt, prunePromptLedgers, sameSubmittedPrompt } from "../capture/prompt-ledger.js";
+import { claimBackfillPrompt, isBackfillPrompt, promptContentKey, prunePromptLedgers, sameSubmittedPrompt } from "../capture/prompt-ledger.js";
 import { scrubRecord } from "./privacy.js";
 import { sourcePromptCut } from "./observation-source.js";
 import { runtimeConfigPath } from "../cli/engine-launch.js";
@@ -145,6 +145,15 @@ function errorText(err: unknown): string {
   return (err instanceof Error ? err.message : String(err)).slice(0, ERROR_MAX_CHARS);
 }
 
+// [2026-12-09][fix] A deleted legacy prompt must never come back. Only an exact fingerprint
+// mismatch on uncut text proves the back-fill is a different prompt; a
+// tombstone without a fingerprint, or a cut on either side, stays suppressed.
+function deletedPromptMayMatch(done: CompletedEvent, backfill: string, backfillCut: boolean): boolean {
+  if (typeof done.deletedPromptKey !== "string") return true;
+  if (backfillCut || done.deletedPromptCut !== false) return true;
+  return promptContentKey(backfill) === done.deletedPromptKey;
+}
+
 function serverSpoolTargets(restPort: number): string[] {
   const url = `http://localhost:${restPort}`;
   const dirs = new Set<string>([spoolDir()]);
@@ -263,7 +272,9 @@ export function registerCaptureFunctions(
     const legacyKey = captureKey(payload.project, payload.sessionId, legacyPromptEventId(payload.sessionId, promptId));
     const done = await kv.get<CompletedEvent>(eventScope(legacyKey), legacyKey);
     let observationId = done?.observationId ?? observationIdFor(legacyKey, payload.timestamp, 0);
-    if (done?.state !== "deleted") {
+    if (done?.state === "deleted") {
+      if (!deletedPromptMayMatch(done, scrubbed, truncated === true)) return null;
+    } else {
       const stored = await kv.get<CompressedObservation>(KV.observations(payload.sessionId), observationId);
       const source = stored?.source;
       if (typeof source?.userPrompt !== "string") return null;

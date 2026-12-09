@@ -65,6 +65,22 @@ class RetryableError extends Error {
   constructor(message: string, readonly retryAfterMs?: number) { super(message); }
 }
 
+// [2026-12-09][fix] A timeout or reset after the request left can still be
+// billed, so only codes that mean the connection never opened are retried.
+const UNSENT_REQUEST_CODES = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT"]);
+
+function requestNeverSent(error: unknown): boolean {
+  if (!(error instanceof TypeError)) return false;
+  const cause = (error as { cause?: unknown }).cause;
+  const code = cause && typeof cause === "object" ? (cause as { code?: unknown }).code : undefined;
+  return typeof code === "string" && UNSENT_REQUEST_CODES.has(code);
+}
+
+function acceptanceUnknown(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return error.name === "TimeoutError" || error.name === "AbortError" || (error instanceof TypeError && !requestNeverSent(error));
+}
+
 function retryAfter(header: string | null): number | undefined {
   if (!header) return undefined;
   const seconds = Number(header);
@@ -130,8 +146,11 @@ export function createChatClient(options: ChatClientOptions): ChatClient {
           }
           return { ...parseCompletion(await response.json(), REASONING_MODEL.test(request.model)), latencyMs: performance.now() - start, attempts: attempt };
         } catch (error) {
-          const retryable = error instanceof RetryableError ||
-            (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError" || error instanceof TypeError));
+          if (acceptanceUnknown(error)) {
+            throw new Error(scrub(error instanceof Error ? error.message : String(error)) +
+              "; the request may have been accepted, so it was not sent again");
+          }
+          const retryable = error instanceof RetryableError || requestNeverSent(error);
           if (!retryable || attempt >= maxAttempts) {
             throw new Error(scrub(error instanceof Error ? error.message : String(error)) +
               (retryable ? " after " + attempt + " attempts" : ""));

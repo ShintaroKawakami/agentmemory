@@ -1,5 +1,8 @@
 import { KV } from "../state/schema.js";
 import type { StateKV } from "../state/kv.js";
+import type { ObservationSource } from "../types.js";
+import { promptContentKey } from "./prompt-ledger.js";
+import { sourcePromptCut } from "../functions/observation-source.js";
 
 export const EVENT_SHARD_CHARS = 2;
 export const EVENT_SHARDS = 16 ** EVENT_SHARD_CHARS;
@@ -15,6 +18,17 @@ export interface CompletedEvent {
   attempts: number;
   state?: "deleted";
   deletedAt?: string;
+  deletedPromptKey?: string;
+  deletedPromptCut?: boolean;
+}
+
+function deletedPromptFingerprint(source: unknown): Pick<CompletedEvent, "deletedPromptKey" | "deletedPromptCut"> {
+  if (!source || typeof source !== "object") return {};
+  const userPrompt = (source as ObservationSource).userPrompt;
+  if (typeof userPrompt !== "string") return {};
+  const key = promptContentKey(userPrompt);
+  if (!key) return {};
+  return { deletedPromptKey: key, deletedPromptCut: sourcePromptCut(source as ObservationSource) };
 }
 
 export function captureEventShard(key: string): string {
@@ -31,7 +45,7 @@ export function isCaptureKey(value: unknown): value is string {
 
 export async function markCaptureEventDeleted(
   kv: StateKV,
-  observation: { id: string; sessionId?: string; captureKey?: unknown } | null | undefined,
+  observation: { id: string; sessionId?: string; captureKey?: unknown; source?: unknown } | null | undefined,
 ): Promise<void> {
   const key = observation?.captureKey;
   if (!observation || !isCaptureKey(key)) return;
@@ -50,6 +64,7 @@ export async function markCaptureEventDeleted(
     attempts: existing?.attempts ?? 0,
     state: "deleted",
     deletedAt: now,
+    ...deletedPromptFingerprint(observation.source),
   };
   await kv.set(scope, key, marker);
 }

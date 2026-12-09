@@ -92,6 +92,12 @@ describe("engine state store paths (#913)", () => {
 
   it("renders a drive-qualified Windows data dir from any host", () => {
     expect(() => renderWorkerCompose({ ...runtime("C:\\agentmemory"), nodeBin: "C:\\nodejs\\node.exe", windows: true })).not.toThrow();
+    expect(() => renderWorkerCompose({ ...runtime("\\\\server\\share\\agentmemory"), nodeBin: "C:\\nodejs\\node.exe", windows: true })).not.toThrow();
+  });
+
+  it("refuses a drive-relative Windows data dir from any host", () => {
+    expect(() => renderWorkerCompose({ ...runtime("\\agentmemory"), nodeBin: "C:\\nodejs\\node.exe", windows: true })).toThrow(/must be an absolute path/);
+    expect(() => renderWorkerCompose({ ...runtime("C:agentmemory"), nodeBin: "C:\\nodejs\\node.exe", windows: true })).toThrow(/must be an absolute path/);
   });
 
   it("resolves the Windows default data dir to an absolute path from any working directory", () => {
@@ -146,6 +152,14 @@ describe("inspectStateStore (#913)", () => {
     const relativeCheck = inspectStateStore(relative, { workerUptimeMs: 0, exists: () => true, platform: "win32" });
     expect(relativeCheck.ok).toBe(false);
     if (!relativeCheck.ok) expect(relativeCheck.problem).toMatch(/relative/);
+    const driveRelative = composeText.replace(/file_path: .*/, "file_path: '\\agentmemory\\state_store.db'");
+    const driveRelativeCheck = inspectStateStore(driveRelative, { workerUptimeMs: 0, exists: () => true, platform: "win32" });
+    expect(driveRelativeCheck.ok).toBe(false);
+    if (!driveRelativeCheck.ok) expect(driveRelativeCheck.problem).toMatch(/relative/);
+    for (const qualified of ["C:\\agentmemory\\state_store.db", "\\\\server\\share\\state_store.db"]) {
+      const text = composeText.replace(/file_path: .*/, `file_path: '${qualified}'`);
+      expect(inspectStateStore(text, { workerUptimeMs: 0, exists: () => true, platform: "win32" })).toMatchObject({ ok: true, kind: "file", path: qualified });
+    }
     const memory = composeText.replace("store_method: file_based", "store_method: in_memory");
     expect(inspectStateStore(memory, { workerUptimeMs: 0, exists: () => true }).ok).toBe(false);
     expect(inspectStateStore("containers: {}\n", { workerUptimeMs: 0, exists: () => true }).ok).toBe(false);

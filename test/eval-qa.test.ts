@@ -406,6 +406,27 @@ describe("chat client", () => {
     expect(body).toMatchObject({ model: "gpt-4o", temperature: 0, max_tokens: 10, response_format: { type: "json_object" } });
   });
 
+  it("does not resend a paid request whose acceptance is unknown", async () => {
+    const request = { model: "m", prompt: "p", temperature: 0, maxTokens: 1 };
+    const timeout = vi.fn().mockRejectedValue(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+    const timedOut = createChatClient({ apiKey: "k", baseUrl: "https://api.test/v1", fetchImpl: timeout, sleep: async () => {} });
+    await expect(timedOut.complete(request)).rejects.toThrow(/may have been accepted/);
+    expect(timeout).toHaveBeenCalledTimes(1);
+    const reset = vi.fn().mockRejectedValue(new TypeError("fetch failed", { cause: Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }) }));
+    const dropped = createChatClient({ apiKey: "k", baseUrl: "https://api.test/v1", fetchImpl: reset, sleep: async () => {} });
+    await expect(dropped.complete(request)).rejects.toThrow(/may have been accepted/);
+    expect(reset).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries a request that never reached the server", async () => {
+    const fetchImpl = vi.fn()
+      .mockRejectedValueOnce(new TypeError("fetch failed", { cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }) }))
+      .mockResolvedValueOnce(Response.json({ id: "r2", model: "m", choices: [{ message: { content: "ok" } }] }));
+    const client = createChatClient({ apiKey: "k", baseUrl: "https://api.test/v1", fetchImpl, sleep: async () => {} });
+    await expect(client.complete({ model: "m", prompt: "p", temperature: 0, maxTokens: 1 })).resolves.toMatchObject({ text: "ok", attempts: 2 });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
   it("fails fast on client errors and malformed bodies without leaking keys", async () => {
     const client = createChatClient({ apiKey: "k", baseUrl: "https://api.test/v1", sleep: async () => {},
       fetchImpl: vi.fn().mockResolvedValue(new Response("bad key sk-abcdef123", { status: 401 })) });

@@ -294,6 +294,46 @@ describe("distinct prompts that share a host prompt id", () => {
     expect(await send(transcriptFill("continue", 1, { promptId: OTHER_PROMPT_ID }))).toMatchObject({ status: "accepted" });
   });
 
+  it("keeps a deleted legacy prompt deleted but accepts a different prompt under the same prompt id", async () => {
+    const kv = mockKV();
+    const { send } = await boot(kv);
+    const { markCaptureEventDeleted } = await import("../src/capture/event-record.js");
+    await send(legacy({ prompt: "Delete this synthetic note" }));
+    const [stored] = prompts(kv) as Array<{ id: string; sessionId: string }>;
+    kv.store.get(KV.observations(SESSION))!.delete(stored!.id);
+    await markCaptureEventDeleted(kv as never, stored);
+    expect(await send(transcriptFill("Delete  this synthetic\nnote", 0))).toMatchObject({ status: "duplicate" });
+    expect(prompts(kv)).toHaveLength(0);
+    expect(await send(transcriptFill("A different synthetic request", 1))).toMatchObject({ status: "accepted" });
+    expect(prompts(kv)).toHaveLength(1);
+  });
+
+  it("keeps a deleted legacy prompt without a recorded fingerprint suppressed for any text", async () => {
+    const kv = mockKV();
+    const { send } = await boot(kv);
+    const { captureKey } = await import("../src/functions/capture.js");
+    const { captureEventScope } = await import("../src/capture/event-record.js");
+    await send(legacy({ prompt: "Old synthetic note" }));
+    const key = captureKey("proj", SESSION, legacyPromptEventId(SESSION, PROMPT_ID));
+    const done = kv.store.get(captureEventScope(key))!.get(key) as Record<string, unknown>;
+    kv.store.get(captureEventScope(key))!.set(key, { ...done, state: "deleted" });
+    expect(await send(transcriptFill("A different synthetic request", 0))).toMatchObject({ status: "duplicate" });
+  });
+
+  it("keeps a deleted cut legacy prompt suppressed when the back-fill cannot be compared by fingerprint", async () => {
+    const kv = mockKV();
+    const { send } = await boot(kv);
+    const { markCaptureEventDeleted } = await import("../src/capture/event-record.js");
+    const wide = "語".repeat(6000);
+    await send(legacy({ prompt: wide, backfill: true }));
+    const [stored] = prompts(kv) as Array<{ id: string; sessionId: string; source?: { truncated?: boolean } }>;
+    expect(stored!.source?.truncated).toBe(true);
+    kv.store.get(KV.observations(SESSION))!.delete(stored!.id);
+    await markCaptureEventDeleted(kv as never, stored);
+    expect(await send(transcriptFill(wide, 0))).toMatchObject({ status: "duplicate" });
+    expect(prompts(kv)).toHaveLength(0);
+  });
+
   it("keeps a matched back-fill a duplicate after the legacy record expires", async () => {
     const kv = mockKV();
     const { send } = await boot(kv);
