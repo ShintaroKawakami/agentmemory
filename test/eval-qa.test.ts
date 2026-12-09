@@ -418,6 +418,20 @@ describe("chat client", () => {
     expect(reset).toHaveBeenCalledTimes(1);
   });
 
+  it("does not resend a request whose response body fails to read", async () => {
+    const request = { model: "m", prompt: "p", temperature: 0, maxTokens: 1 };
+    const bodyFailures = [
+      new TypeError("fetch failed", { cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }) }),
+      new DOMException("The operation was aborted due to timeout", "TimeoutError"),
+    ];
+    for (const failure of bodyFailures) {
+      const fetchImpl = vi.fn().mockResolvedValue({ status: 200, ok: true, headers: new Headers(), json: () => Promise.reject(failure) });
+      const client = createChatClient({ apiKey: "k", baseUrl: "https://api.test/v1", fetchImpl, sleep: async () => {} });
+      await expect(client.complete(request)).rejects.toThrow(failure.message);
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+    }
+  });
+
   it("retries a request that never reached the server", async () => {
     const fetchImpl = vi.fn()
       .mockRejectedValueOnce(new TypeError("fetch failed", { cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }) }))

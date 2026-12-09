@@ -131,6 +131,7 @@ export function createChatClient(options: ChatClientOptions): ChatClient {
       if (request.seed !== undefined) payload.seed = request.seed;
       const start = performance.now();
       for (let attempt = 1; ; attempt++) {
+        let responded = false;
         try {
           const response = await fetchImpl(completionsUrl, {
             method: "POST",
@@ -138,6 +139,7 @@ export function createChatClient(options: ChatClientOptions): ChatClient {
             body: JSON.stringify(payload),
             signal: AbortSignal.timeout(timeoutMs),
           });
+          responded = true;
           if (response.status === 429 || response.status >= 500) {
             throw new RetryableError("HTTP " + response.status, retryAfter(response.headers.get("retry-after")));
           }
@@ -146,11 +148,16 @@ export function createChatClient(options: ChatClientOptions): ChatClient {
           }
           return { ...parseCompletion(await response.json(), REASONING_MODEL.test(request.model)), latencyMs: performance.now() - start, attempts: attempt };
         } catch (error) {
-          if (acceptanceUnknown(error)) {
+          // [2026-12-09][fix] Once a response arrived the request was accepted,
+          // so only an HTTP 429/5xx status may send it again.
+          if (responded && !(error instanceof RetryableError)) {
+            throw new Error(scrub(error instanceof Error ? error.message : String(error)));
+          }
+          if (!responded && acceptanceUnknown(error)) {
             throw new Error(scrub(error instanceof Error ? error.message : String(error)) +
               "; the request may have been accepted, so it was not sent again");
           }
-          const retryable = error instanceof RetryableError || requestNeverSent(error);
+          const retryable = error instanceof RetryableError || (!responded && requestNeverSent(error));
           if (!retryable || attempt >= maxAttempts) {
             throw new Error(scrub(error instanceof Error ? error.message : String(error)) +
               (retryable ? " after " + attempt + " attempts" : ""));

@@ -214,12 +214,13 @@ describe("Worker Compose environment", () => {
     homeDir: "/home/u",
     startupTimeoutMs: 300_000,
     linux: true,
+    windows: false,
   };
 
   it("passes the data root the hooks resolve their default spool from", () => {
     const linux = parse(renderWorkerCompose({ ...base, windows: false, workerEnvironment: { XDG_DATA_HOME: "/home/u/.data" } }));
     expect(linux.containers.agentmemory.environment.XDG_DATA_HOME).toBe("/home/u/.data");
-    const windows = parse(renderWorkerCompose({ ...base, windows: true, nodeBin: "C:\\node\\node.exe", workerEnvironment: { APPDATA: "C:\\Users\\u\\AppData\\Roaming", PATH: "C:\\node" } }));
+    const windows = parse(renderWorkerCompose({ ...base, dataDir: "C:\\am\\data", projectRoot: "C:\\am\\pkg", homeDir: "C:\\Users\\u", windows: true, nodeBin: "C:\\node\\node.exe", workerEnvironment: { APPDATA: "C:\\Users\\u\\AppData\\Roaming", PATH: "C:\\node" } }));
     expect(windows.containers.agentmemory.environment.APPDATA).toBe("C:\\Users\\u\\AppData\\Roaming");
     const unset = parse(renderWorkerCompose({ ...base, workerEnvironment: {} }));
     expect(unset.containers.agentmemory.environment.XDG_DATA_HOME).toBeUndefined();

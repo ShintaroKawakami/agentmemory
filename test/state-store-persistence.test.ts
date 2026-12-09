@@ -98,6 +98,7 @@ describe("engine state store paths (#913)", () => {
   it("refuses a drive-relative Windows data dir from any host", () => {
     expect(() => renderWorkerCompose({ ...runtime("\\agentmemory"), nodeBin: "C:\\nodejs\\node.exe", windows: true })).toThrow(/must be an absolute path/);
     expect(() => renderWorkerCompose({ ...runtime("C:agentmemory"), nodeBin: "C:\\nodejs\\node.exe", windows: true })).toThrow(/must be an absolute path/);
+    expect(() => renderWorkerCompose({ ...runtime("/agentmemory"), nodeBin: "C:\\nodejs\\node.exe", windows: true })).toThrow(/must be an absolute path/);
   });
 
   it("resolves the Windows default data dir to an absolute path from any working directory", () => {
