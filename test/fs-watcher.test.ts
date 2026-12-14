@@ -23,18 +23,44 @@ async function startRegisteredWatcher(watcher: FilesystemWatcher, root: string):
   const handle = watcher.watchers[0];
   let registered = false;
   let probe = 0;
+  let changeCount = 0;
+  let readinessMatchCount = 0;
+  let firstChangeMs: number | null = null;
+  let watchErrorCode: string | null = null;
+  const startedAt = Date.now();
   const onChange = (_event: string, filename: string | null) => {
-    if (filename?.startsWith("watch-ready-")) registered = true;
+    changeCount += 1;
+    if (firstChangeMs === null) firstChangeMs = Date.now() - startedAt;
+    if (filename?.startsWith("watch-ready-")) {
+      readinessMatchCount += 1;
+      registered = true;
+    }
+  };
+  const onError = (err: NodeJS.ErrnoException) => {
+    if (watchErrorCode === null) {
+      watchErrorCode = typeof err.code === "string" && err.code.length > 0 ? err.code : "unknown";
+    }
   };
 
   handle.on("change", onChange);
+  handle.on("error", onError);
   try {
     await vi.waitFor(() => {
       if (!registered) writeFileSync(join(root, `watch-ready-${probe++}.lock`), ".");
       expect(registered, "native watcher should deliver the readiness event").toBe(true);
     }, { timeout: WATCH_REGISTRATION_TIMEOUT_MS, interval: 25 });
+  } catch (err) {
+    const firstChange =
+      firstChangeMs === null ? "none" : `${firstChangeMs}ms`;
+    const error = watchErrorCode === null ? "none" : watchErrorCode;
+    // Failure-only counters: no paths, bodies, secrets, or probe filenames.
+    console.error(
+      `[fs-watcher readiness] changes=${changeCount} readinessMatches=${readinessMatchCount} firstChange=${firstChange} error=${error}`,
+    );
+    throw err;
   } finally {
     handle.off("change", onChange);
+    handle.off("error", onError);
   }
 }
 
