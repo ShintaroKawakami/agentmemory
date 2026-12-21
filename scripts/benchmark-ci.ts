@@ -84,7 +84,10 @@ async function benchmark(Index: typeof SearchIndex, priorSearch: typeof search,
         retrieval: id === "hotpot" ? "mem::search on one saved memory per article" : "SearchIndex on whole sessions" } });
     const paired = compareRuns(dir, "previous", dir, "candidate");
     const control = compareRuns(dir, "previous", dir, "sqlite");
-    if (paired.totals.scored + paired.totals.unscorable !== expected) throw new Error(`Incomplete ${name} comparison`);
+    const { scored, unscorable } = paired.totals;
+    if (scored + unscorable !== expected || (values.base && scored !== expected)) {
+      throw new Error(`Incomplete ${name} comparison: ${scored}/${expected} scored, ${unscorable} unscorable`);
+    }
     panels.push(measuredPanel(name, tag, paired.totals, control.totals));
     if (id === "locomo") {
       panels.push(measuredPanel("LoCoMo multi-hop", tag, paired.byType["multi-hop"], control.byType["multi-hop"]));
