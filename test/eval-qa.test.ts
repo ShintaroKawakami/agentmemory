@@ -1,16 +1,18 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import {
-  dateSortKey, fill, locomo, locomoF1, locomoHistory, longMemEval, longMemEvalJudgeTemplate, normalizeAnswer, parseLabel, tokenF1,
+  dateSortKey, fill, locomo, locomoF1, locomoHistory, longMemEval, longMemEvalJudgeTemplate, normalizeAnswer, parseLabel,
+  pythonJsonDumps, tokenF1,
 } from "../eval/runner/qa/benchmarks.js";
 import { ensureDataset, type DatasetSpec } from "../eval/runner/qa/datasets.js";
 import { beam, eventOrderingTau, parseNugget, summarizeBeam } from "../eval/runner/qa/beam.js";
 import { BEAM_CHUNK_CHARS, BEAM_TIERS, beamHaystack, beamQuestions, loadBeam } from "../eval/runner/qa/beam-data.js";
+import { runQaCommand } from "../eval/runner/qa/command.js";
 import { porterStem } from "../eval/runner/qa/porter.js";
-import { DEFAULT_BASE_URL, chatClientFromEnv, createChatClient, type ChatClient } from "../eval/runner/qa/llm.js";
+import { DEFAULT_BASE_URL, chatClientFromEnv, createChatClient, readerClientFromEnv, requestSettings, type ChatClient } from "../eval/runner/qa/llm.js";
 import { ADVERSARIAL_GOLD, loadLocomo } from "../eval/runner/qa/locomo.js";
 import { mockReply, startMockServer } from "../eval/runner/qa/mock-server.js";
 import { runQa, type QaItem, type QaRunOptions } from "../eval/runner/qa/pipeline.js";
@@ -69,6 +71,65 @@ function options(overrides: Partial<QaRunOptions>): QaRunOptions {
   };
 }
 
+describe("batched reader runs", () => {
+  it("answers later questions while earlier ones wait on a batch", async () => {
+    const waiting: Array<() => void> = [];
+    let readerCalls = 0;
+    const batched: ChatClient = {
+      endpoint: "https://api.anthropic.com/v1",
+      batchMode: "anthropic-message-batches",
+      complete(request) {
+        readerCalls++;
+        return new Promise((resolve) => {
+          waiting.push(() => resolve({ text: "Lot B", responseModel: request.model, requestId: null,
+            usage: null, latencyMs: 1, attempts: 1 }));
+          if (waiting.length === 3) waiting.splice(0).forEach((release) => release());
+        });
+      },
+    };
+    const items = ["q1", "q2", "q3"].map((id) => item({ id, groupKey: id }));
+    const receipts = await runQa(options({ items, readerClient: batched, concurrency: 4,
+      client: scripted(["yes", "yes", "yes"]) }));
+    expect(readerCalls).toBe(3);
+    expect(receipts.map((r) => r.status)).toEqual(["ok", "ok", "ok"]);
+  });
+
+  it("drains started batches and rejects if a receipt write fails during the next import", async () => {
+    const waiting: Array<() => void> = [];
+    const reader = scripted(["Lot B", "Lot B", "Lot B"]);
+    let drained = false;
+    const run = options({
+      items: ["q1", "q2", "q3"].map(id => item({ id, groupKey: id })),
+      concurrency: 4, client: scripted(["yes", "yes", "yes"]),
+      readerClient: {
+        ...reader, batchMode: "anthropic-message-batches",
+        async complete(request) {
+          const index = waiting.length;
+          if (index < 2) await new Promise<void>(resolve => waiting.push(resolve));
+          if (index === 1) drained = true;
+          return reader.complete(request);
+        },
+      },
+    });
+    let imports = 0;
+    run.adapter.init = async () => {
+      if (++imports === 3) {
+        const path = join(run.outDir, "receipts.ndjson");
+        mkdirSync(path);
+        waiting[0]();
+        // Let the first write fail before the import returns. The second batch is still pending.
+        await new Promise<void>(resolve => setImmediate(resolve));
+        rmSync(path, { recursive: true });
+        setImmediate(waiting[1]);
+      }
+      return {};
+    };
+    await expect(runQa(run)).rejects.toMatchObject({ code: "EISDIR" });
+    expect(drained).toBe(true);
+    expect(readdirSync(run.outDir)).not.toContain("summary.json");
+  });
+});
+
 describe("BEAM loading and judging", () => {
   it("loads the pinned local fixture and separate production shard pins", async () => {
     const loaded = await loadBeam("100K", { download: false, smoke: true });
@@ -95,6 +156,20 @@ describe("BEAM loading and judging", () => {
     expect(history[0].content).toBe("user: " + "a".repeat(BEAM_CHUNK_CHARS - 7));
     expect(history[1].content).toBe("😀 at the end\nassistant: first reply");
     expect(history[2].content).toBe("user: second plan");
+    expect(history.map(chunk => chunk.turns)).toEqual([
+      [{ role: "user", content: "a".repeat(BEAM_CHUNK_CHARS - 7) }],
+      [{ role: "user", content: "😀 at the end" }, { role: "assistant", content: "first reply" }],
+      [{ role: "user", content: "second plan" }],
+    ]);
+  });
+
+  it("keeps inline speaker labels in the original BEAM turn across chunk boundaries", () => {
+    const content = "z".repeat(2 * BEAM_CHUNK_CHARS) + "\nuser: quoted text";
+    const chunks = beamHaystack([[{ role: "assistant", content }]], "chat", "100K");
+    expect(chunks).toHaveLength(3);
+    expect(chunks.map(s => s.content).join("")).toBe("assistant: " + content);
+    expect(chunks.map(s => s.turns?.[0].role)).toEqual(["assistant", "assistant", "assistant"]);
+    expect(chunks.map(s => s.turns?.[0].content).join("")).toBe(content);
   });
 
   it("uses the official reference fields instead of substituting rubric text", () => {
@@ -224,6 +299,24 @@ describe("LoCoMo scoring", () => {
     expect(history.indexOf("early")).toBeLessThan(history.indexOf("late"));
   });
 
+  it("asks the LoCoMo reader for complete answers grounded in the dated sessions", () => {
+    const prompt = locomo().reader(item({ question: "Which sports did Ann play?", speakers: ["Ann", "Bo"] }), [
+      { sessionId: "b", timestamp: "2:00 pm on 9 May, 2023", content: "Bo: We played tennis yesterday." },
+      { sessionId: "a", timestamp: "1:56 pm on 8 May, 2023", content: "Ann: I played football." },
+    ]);
+    expect(prompt.id).toBe("locomo-reader-v2");
+    expect(prompt.text).toContain("between Ann and Bo");
+    expect(prompt.text).toContain("enumerate every distinct matching item or event across the sessions");
+    expect(prompt.text).toContain("Resolve relative time expressions against the date of the session");
+    expect(prompt.text).toContain("use well-supported inference and common knowledge");
+    expect(prompt.text).toContain('Say "not mentioned" only if there is no relevant evidence at all.');
+    expect(prompt.text).toContain("Give the shortest complete answer.");
+    expect(prompt.text).not.toContain("5-6 words");
+    expect(prompt.text).toContain("[Session date: 1:56 pm on 8 May, 2023]\nAnn: I played football.");
+    expect(prompt.text).toContain("[Session date: 2:00 pm on 9 May, 2023]\nBo: We played tennis yesterday.");
+    expect(prompt.text).toContain("Question: Which sports did Ann play?");
+  });
+
   it("normalizes and scores F1 like the reference evaluator", () => {
     expect(normalizeAnswer("The cat, and a Dog!")).toBe("cat dog");
     expect(tokenF1("running dogs", "dog runs")).toBe(1);
@@ -281,39 +374,129 @@ describe("LoCoMo scoring", () => {
     const all = loadLocomo(locomoFile(), { includeAdversarial: true });
     expect(all[2]).toMatchObject({ type: "adversarial", answer: ADVERSARIAL_GOLD, answerability: "unanswerable", goldSessionIds: [] });
   });
+
+  it("filters LoCoMo categories before stratifying and limiting the pinned selection shape", async () => {
+    const data = locomoFile();
+    const fixture = JSON.parse(readFileSync(data, "utf8"));
+    fixture[0].qa.push(
+      { category: 1, question: "What did Ann and Bo do?", answer: "A support group and a photo" },
+      { category: 3, question: "Where might Bo have been?", answer: "A lake" },
+    );
+    writeFileSync(data, JSON.stringify(fixture));
+    const out = join(temporary(), "out");
+    await runQaCommand("locomo", [
+      "--data", data, "--offline", "--allow-unpinned", "--mock", "--adapter", "bm25", "--out", out,
+      "--include-adversarial", "--categories", "1,3", "--stratify", "1", "--limit", "2", "--locomo-reader", "v1",
+    ]);
+    const manifest = JSON.parse(readFileSync(join(out, "manifest.json"), "utf8"));
+    expect(manifest.selection).toEqual({
+      categories: [1, 3], stratify: 1, limit: 2, full: false, questions: 2, selectedQuestionIds: ["conv-1:1", "conv-1:4"],
+    });
+    const summary = JSON.parse(readFileSync(join(out, "summary.json"), "utf8"));
+    expect(summary.comparableBlockers).toContain("subset of the benchmark questions");
+    expect(manifest.reader.promptSource).toContain("locomo-reader-v1");
+    expect(summary.comparableBlockers).not.toContain("locomo-reader-v2 differs from the standard LoCoMo reader prompt");
+  });
+
+  it("rejects malformed, non-LoCoMo and non-opted-in adversarial category selections", async () => {
+    await expect(runQaCommand("locomo", ["--categories", "1,"])).rejects.toThrow(/comma-separated list/);
+    await expect(runQaCommand("longmemeval-s", ["--categories", "1"])).rejects.toThrow(/LoCoMo only/);
+    await expect(runQaCommand("locomo", ["--categories", "5"])).rejects.toThrow(/requires --include-adversarial/);
+  });
+
+  it("treats an explicit selection of every default LoCoMo category as full", async () => {
+    const data = locomoFile();
+    const fixture = JSON.parse(readFileSync(data, "utf8"));
+    fixture[0].qa.push(
+      { category: 3, question: "Where might Bo have been?", answer: "A lake" },
+      { category: 4, question: "What did Ann attend?", answer: "A support group" },
+    );
+    writeFileSync(data, JSON.stringify(fixture));
+    const out = join(temporary(), "out");
+    await runQaCommand("locomo", [
+      "--data", data, "--offline", "--allow-unpinned", "--mock", "--adapter", "bm25", "--out", out,
+      "--categories", "4,1,3,2,1",
+    ]);
+    const manifest = JSON.parse(readFileSync(join(out, "manifest.json"), "utf8"));
+    expect(manifest.selection).toEqual({
+      categories: [4, 1, 3, 2], full: true, questions: 4, selectedQuestionIds: ["conv-1:0", "conv-1:1", "conv-1:3", "conv-1:4"],
+    });
+    const summary = JSON.parse(readFileSync(join(out, "summary.json"), "utf8"));
+    expect(summary.comparableBlockers).not.toContain("subset of the benchmark questions");
+  });
+
+  it("records both category and type filters as a subset", async () => {
+    const out = join(temporary(), "out");
+    await runQaCommand("locomo", [
+      "--data", locomoFile(), "--offline", "--allow-unpinned", "--mock", "--adapter", "bm25", "--out", out,
+      "--categories", "1,2,3,4", "--types", "multi-hop", "--locomo-reader", "v1",
+    ]);
+    const manifest = JSON.parse(readFileSync(join(out, "manifest.json"), "utf8"));
+    expect(manifest.selection).toEqual({
+      categories: [1, 2, 3, 4], types: ["multi-hop"], full: false, questions: 1, selectedQuestionIds: ["conv-1:1"],
+    });
+    expect(manifest.reader.promptSource).toContain("locomo-reader-v1");
+    const summary = JSON.parse(readFileSync(join(out, "summary.json"), "utf8"));
+    expect(summary.comparableBlockers).toContain("subset of the benchmark questions");
+  });
+
+  it("rejects unsupported reader versions or a LoCoMo reader option for another benchmark", async () => {
+    await expect(runQaCommand("locomo", ["--locomo-reader", "v3"])).rejects.toThrow(/must be v1 or v2/);
+    await expect(runQaCommand("longmemeval-s", ["--locomo-reader", "v1"])).rejects.toThrow(/LoCoMo only/);
+  });
 });
 
 describe("QA pipeline receipts", () => {
   it.each([
     { name: "standard settings", reason: null },
     { name: "non-standard k", k: 1, reason: "retrieval k differs from the standard k=10" },
-    { name: "non-standard reader request", reader: "other", reason: "reader model differs from the standard reader" },
-    { name: "substituted reader", reported: "other", reason: "endpoint answered with a reader model other than the standard reader" },
+    { name: "reader of choice on a provider API", reader: "claude-opus-5-5", reported: "claude-opus-5-5", reason: null },
+    { name: "substituted reader", reported: "other", reason: "endpoint answered with a reader model other than the requested reader" },
+    { name: "alias answered by its dated snapshot", reader: "gpt-4o-mini", reported: "gpt-4o-mini-2024-07-18", reason: null },
+    { name: "alias answered by another model", reader: "gpt-4o", reported: "gpt-4o-mini-2024-07-18",
+      reason: "endpoint answered with a reader model other than the requested reader" },
+    { name: "non-standard reader off the provider APIs", reader: "other", reported: "other", endpoint: "https://example.test/v1",
+      reason: ["reader model differs from the standard reader",
+        "endpoint answered with a reader model other than the standard reader", "uses a non-standard model endpoint"] },
     { name: "custom endpoint", endpoint: "https://example.test/v1", reason: "uses a non-standard model endpoint" },
-    { name: "chain-of-thought prompt", cot: true, reason: "chain-of-thought reader prompt instead of the standard prompt" },
-    { name: "adversarial LoCoMo", adversarial: true, reason: "includes LoCoMo adversarial questions" },
-  ])("assesses comparability with $name", async ({ k, reader, reported, endpoint, cot, adversarial, reason }) => {
-    const benchmark = adversarial ? locomo() : longMemEval({ cot: cot ?? false });
+    { name: "official chain-of-thought prompt", cot: true, reason: null },
+    { name: "official reading notes", con: true, reason: null },
+    { name: "notes answered by another model", con: true, noteReported: "other",
+      reason: "endpoint answered with a note model other than the requested note model" },
+    { name: "custom endpoint substituting the reader for notes", con: true, endpoint: "https://example.test/v1",
+      noteModel: "claude-haiku-5-5", noteReported: "gpt-4o-2024-08-06",
+      reason: ["endpoint answered with a note model other than the requested note model", "uses a non-standard model endpoint"] },
+    { name: "revised LoCoMo reader", locomoRun: true, reason: null },
+    { name: "adversarial LoCoMo", locomoRun: true, adversarial: true, reason: "includes LoCoMo adversarial questions" },
+  ])("assesses comparability with $name", async ({ k, reader, reported, noteModel, noteReported, endpoint, cot, con, adversarial, locomoRun, reason }) => {
+    const benchmark = locomoRun ? locomo() : longMemEval({ cot: cot ?? false, ...(con ? { historyFormat: "json", con } : {}) });
     const client: ChatClient = {
       endpoint: endpoint ?? DEFAULT_BASE_URL,
       async complete(request) {
-        const isReader = request.maxTokens === benchmark.readerMaxTokens && (!adversarial || !request.json);
+        if (request.prompt.startsWith("I will give you a chat history")) {
+          return { text: "note", responseModel: noteReported ?? benchmark.defaultReaderModel, usage: null, requestId: null, latencyMs: 1, attempts: 1 };
+        }
+        const isReader = request.maxTokens === benchmark.readerMaxTokens && (!locomoRun || !request.json);
         return {
-          text: isReader ? "Lot B" : adversarial ? '{"label":"CORRECT"}' : "yes",
+          text: isReader ? "Lot B" : locomoRun ? '{"label":"CORRECT"}' : "yes",
           responseModel: isReader ? reported ?? benchmark.defaultReaderModel : benchmark.defaultJudgeModel,
           usage: null, requestId: null, latencyMs: 1, attempts: 1,
         };
       },
     };
     const run = options({
-      benchmark, client, k: k ?? 10, readerModel: reader ?? benchmark.defaultReaderModel,
-      judgeModel: benchmark.defaultJudgeModel, items: [item(adversarial ? { category: 5 } : {})],
+      benchmark, client, noteModel, k: k ?? 10, readerModel: reader ?? benchmark.defaultReaderModel,
+      judgeModel: benchmark.defaultJudgeModel, items: [item(adversarial ? { category: 5 } : con ? { haystack: item().haystack.map((s) => ({ ...s,
+        turns: [{ role: "user", content: s.content }] })) } : {})],
     });
     await runQa(run);
-    const source = JSON.parse(readFileSync(join(run.outDir, "manifest.json"), "utf8")).source;
+    const manifest = JSON.parse(readFileSync(join(run.outDir, "manifest.json"), "utf8"));
+    const source = manifest.source;
     const summary = JSON.parse(readFileSync(join(run.outDir, "summary.json"), "utf8"));
-    const blockers = [source.dirty && "uncommitted changes in the working tree", reason].filter(Boolean);
+    const blockers = [source.dirty && "uncommitted changes in the working tree",
+      locomoRun && "locomo-reader-v2 differs from the standard LoCoMo reader prompt", ...[reason].flat()].filter(Boolean);
     expect(summary).toMatchObject({ completed: 1, failed: 0, comparable: blockers.length === 0, comparableBlockers: blockers });
+    if (locomoRun) expect(manifest.reader.promptSource).toContain("agentmemory locomo-reader-v2");
   });
 
   it("writes manifest, per-question receipts, official hypotheses and summary", async () => {
@@ -330,11 +513,11 @@ describe("QA pipeline receipts", () => {
     const manifest = JSON.parse(readFileSync(join(run.outDir, "manifest.json"), "utf8"));
     expect(manifest).toMatchObject({ benchmark: "longmemeval-s", dataset, mock: false,
       command: { invocation: "npm run eval:longmemeval:qa" }, reader: { model: "reader-1" }, judge: { model: "gpt-4o-2024-08-06" } });
-    expect(manifest.reader.request).toEqual({ temperature: 0, max_tokens: 800 });
+    expect(manifest.reader.request).toEqual({ temperature: 0, max_tokens: 500 });
     const reasoning = options({ readerModel: "o3-mini" });
     await runQa(reasoning);
     expect(JSON.parse(readFileSync(join(reasoning.outDir, "manifest.json"), "utf8")).reader.request)
-      .toEqual({ max_completion_tokens: 800 + 4096 });
+      .toEqual({ max_completion_tokens: 500 + 4096 });
     expect(manifest.source).toHaveProperty("revision");
     expect(manifest.source).toHaveProperty("dirty");
     expect(readFileSync(join(run.outDir, "hypotheses.jsonl"), "utf8")).toBe('{"question_id":"q1","hypothesis":"Lot B"}\n');
@@ -389,6 +572,47 @@ describe("chat client", () => {
 
   it("requires an API key for real runs", () => {
     expect(() => chatClientFromEnv({})).toThrow(/OPENAI_API_KEY is required/);
+  });
+
+  it("builds a separate reader client only from READER_BASE_URL and READER_API_KEY", () => {
+    expect(readerClientFromEnv({})).toBeNull();
+    expect(() => readerClientFromEnv({ READER_API_KEY: "k" })).toThrow(/READER_BASE_URL/);
+    expect(() => readerClientFromEnv({ READER_BASE_URL: "https://api.anthropic.com/v1" })).toThrow(/READER_API_KEY/);
+    expect(readerClientFromEnv({ READER_BASE_URL: "https://api.anthropic.com/v1/", READER_API_KEY: "k" })?.endpoint)
+      .toBe("https://api.anthropic.com/v1");
+  });
+
+  it("gives thinking Claude models a thinking allowance and no temperature", () => {
+    expect(requestSettings("claude-opus-5-5", 0, 500)).toEqual({ max_tokens: 500 + 4096 });
+    expect(requestSettings("anthropic/claude-opus-4-8", 0, 500)).toEqual({ max_tokens: 500 });
+    expect(requestSettings("claude-sonnet-5", 0, 500)).toEqual({ max_tokens: 500 + 4096 });
+    expect(requestSettings("claude-haiku-4-5-20251001", 0, 500)).toEqual({ temperature: 0, max_tokens: 500 });
+    expect(requestSettings("gpt-4o-mini-2024-07-18", 0, 500)).toEqual({ temperature: 0, max_tokens: 500 });
+  });
+
+  it("sends reader calls to the reader client and judge calls to the main client", async () => {
+    const reader = scripted(["Lot B"]);
+    const judge = scripted(["yes"]);
+    const run = options({ client: judge, readerClient: { ...reader, endpoint: "https://reader.test/v1" } });
+    const [receipt] = await runQa(run);
+    expect(receipt).toMatchObject({ status: "ok", correct: true });
+    expect(reader.prompts).toHaveLength(1);
+    expect(judge.prompts).toHaveLength(1);
+    expect(judge.prompts[0]).toContain("Model Response: Lot B");
+    const manifest = JSON.parse(readFileSync(join(run.outDir, "manifest.json"), "utf8"));
+    expect(manifest).toMatchObject({ endpoint: judge.endpoint, readerEndpoint: "https://reader.test/v1" });
+    const summary = JSON.parse(readFileSync(join(run.outDir, "summary.json"), "utf8"));
+    expect(summary.comparableBlockers).toContain("reader uses a non-standard model endpoint");
+  });
+
+  it("counts a reader of choice on the Anthropic API and records its model", async () => {
+    const reader = scripted(["Lot B"]);
+    const run = options({ client: scripted(["yes"]), readerModel: "claude-opus-5-5",
+      readerClient: { endpoint: "https://api.anthropic.com/v1", complete: async (request) => ({ ...(await reader.complete(request)), responseModel: "claude-opus-5-5" }) } });
+    await runQa(run);
+    const summary = JSON.parse(readFileSync(join(run.outDir, "summary.json"), "utf8"));
+    expect(summary).toMatchObject({ readerModel: "claude-opus-5-5", readerResponseModels: ["claude-opus-5-5"] });
+    expect(summary.comparableBlockers).not.toEqual(expect.arrayContaining([expect.stringMatching(/reader/)]));
   });
 
   it("retries rate limits and returns the response model and usage", async () => {
@@ -540,9 +764,11 @@ describe("review fixes", () => {
   });
 
   it("fails a reasoning answer cut off by the completion budget", async () => {
-    const truncated = Response.json({ model: "o3-mini", choices: [{ message: { content: "" }, finish_reason: "length" }] });
-    const client = createChatClient({ apiKey: "k", baseUrl: "https://api.test/v1", fetchImpl: vi.fn().mockResolvedValue(truncated) });
+    const truncated = () => Response.json({ model: "o3-mini", choices: [{ message: { content: "" }, finish_reason: "length" }] });
+    const client = createChatClient({ apiKey: "k", baseUrl: "https://api.test/v1", fetchImpl: vi.fn().mockImplementation(async () => truncated()) });
     await expect(client.complete({ model: "o3-mini", prompt: "p", temperature: 0, maxTokens: 10 })).resolves.toMatchObject({ truncated: true });
+    await expect(client.complete({ model: "claude-opus-5-5", prompt: "p", temperature: 0, maxTokens: 10 })).resolves.toMatchObject({ truncated: true });
+    await expect(client.complete({ model: "gpt-4o-mini", prompt: "p", temperature: 0, maxTokens: 10 })).resolves.not.toHaveProperty("truncated");
     const reasoningReader: ChatClient = { endpoint: "https://api.test/v1", complete: async (request) => ({ text: "partial",
       responseModel: request.model, requestId: "r-cut", usage: { promptTokens: 5, completionTokens: 4106 }, latencyMs: 1, attempts: 1, truncated: true }) };
     const cut = options({ readerModel: "o3-mini", client: reasoningReader });
@@ -567,5 +793,107 @@ describe("review fixes", () => {
       fetchImpl: vi.fn().mockResolvedValue(new Response("[1]")) });
     expect(receipt).toMatchObject({ pinned: false, downloaded: true });
     expect(readdirSync(dir)).toEqual(["d.json"]);
+  });
+});
+
+describe("LongMemEval official reader variants", () => {
+  const turns = (text: string) => [{ role: "user", content: " " + text + " " }, { role: "assistant", content: "Noted." }];
+  const withTurns = (): QaItem => item({ haystack: [
+    { id: "a", timestamp: "2023/05/02 (Tue) 09:00", content: "[user] I like tea", turns: turns("I like tea") },
+    { id: "b", timestamp: "2023/05/01 (Mon) 09:00", content: "[user] I parked in Lot B", turns: turns("I parked in Lot B") },
+  ] });
+
+  it("serializes like Python's json.dumps", () => {
+    expect(pythonJsonDumps([{ role: "user", content: "café \"x\"\n\u{1F600}\u007f" }]))
+      .toBe('[{"role": "user", "content": "caf\\u00e9 \\"x\\"\\n\\ud83d\\ude00\\u007f"}]');
+  });
+
+  it("renders nl and json session history like run_generation.py", () => {
+    const contexts = withTurns().haystack.map((s) => ({ sessionId: s.id, timestamp: s.timestamp, content: s.content, turns: s.turns }));
+    const nl = longMemEval({ cot: false }).reader(item(), contexts).text;
+    expect(nl).toContain("### Session 1:\nSession Date: 2023/05/01 (Mon) 09:00\nSession Content:\n\n\nuser: I parked in Lot B\n\nassistant: Noted.\n");
+    expect(nl).not.toContain("[user]");
+    const json = longMemEval({ cot: false, historyFormat: "json" }).reader(item(), contexts).text;
+    expect(json).toContain('Session Content:\n\n[{"role": "user", "content": " I parked in Lot B "}, {"role": "assistant", "content": "Noted."}]\n');
+    expect(longMemEval({ cot: false }).readerMaxTokens).toBe(500);
+    expect(longMemEval({ cot: true }).readerMaxTokens).toBe(800);
+    expect(() => longMemEval({ cot: false, con: true })).toThrow(/json/);
+  });
+
+  it("repeats a session recorded on several dates once per date, like the official haystack", () => {
+    const [first] = withTurns().haystack;
+    const repeated = { sessionId: first.id, timestamp: "2023/05/01 (Mon) 09:00", additionalTimestamps: ["2023/05/09 (Tue) 10:00"],
+      content: first.content, turns: first.turns };
+    const nl = longMemEval({ cot: false }).reader(item(), [repeated]).text;
+    expect(nl).toContain("### Session 1:\nSession Date: 2023/05/01 (Mon) 09:00");
+    expect(nl).toContain("### Session 2:\nSession Date: 2023/05/09 (Tue) 10:00\nSession Content:\n\n\nuser: " + first.turns![0].content.trim());
+  });
+
+  it("writes a reading note per retrieved session and answers from the notes", async () => {
+    const client = scripted(["note on tea", "note on Lot B", "Lot B", "yes"]);
+    const run = options({ benchmark: longMemEval({ cot: false, historyFormat: "json", con: true }), items: [withTurns()], client, concurrency: 1 });
+    const [receipt] = await runQa(run);
+    expect(receipt).toMatchObject({ status: "ok", correct: true });
+    expect(receipt.notes?.map((n) => n.output)).toEqual(["note on tea", "note on Lot B"]);
+    expect(client.prompts[0]).toMatch(/^I will give you a chat history between you and a user/);
+    expect(client.prompts[0]).toContain('Session Date: 2023/05/02 (Tue) 09:00\nSession Content:\n[{"role": "user", "content": " I like tea "}');
+    expect(client.prompts[0]).toContain("Question Date: 2023/05/30 (Tue) 10:00\nQuestion: Where did I park?\nExtracted note");
+    const reader = client.prompts[2];
+    expect(reader.indexOf('{"session_summary": "note on Lot B"}')).toBeLessThan(reader.indexOf('{"session_summary": "note on tea"}'));
+    expect(reader).not.toContain("I parked in Lot B");
+    const manifest = JSON.parse(readFileSync(join(run.outDir, "manifest.json"), "utf8"));
+    expect(manifest.reader.notes).toEqual({ model: "reader-1", maxTokens: 500, request: { temperature: 0, max_tokens: 500 } });
+    expect(manifest.reader).toMatchObject({ promptSource: expect.stringContaining("json history, chain-of-note"), mode: "non-cot, json history, chain-of-note" });
+    const summary = JSON.parse(readFileSync(join(run.outDir, "summary.json"), "utf8"));
+    expect(summary.usage.notes).toEqual({ promptTokens: 20, completionTokens: 4 });
+    expect(summary.readerMode).toBe("non-cot, json history, chain-of-note");
+    expect(summary.comparableBlockers).not.toEqual(expect.arrayContaining([expect.stringMatching(/chain-of|json|prompt/)]));
+  });
+
+  it("writes a separate reading note for each date a session was recorded on", async () => {
+    const [first] = withTurns().haystack;
+    const repeated = item({ haystack: [{ ...first, timestamp: "2023/05/01 (Mon) 09:00", additionalTimestamps: ["2023/05/09 (Tue) 10:00"] }] });
+    const client = scripted(["note May 1", "note May 9", "tea", "yes"]);
+    const [receipt] = await runQa(options({ benchmark: longMemEval({ cot: false, historyFormat: "json", con: true }), items: [repeated],
+      adapter: fixedAdapter(["a"]), k: 1, client, concurrency: 1 }));
+    expect(receipt).toMatchObject({ status: "ok" });
+    expect(client.prompts[0]).toContain("Session Date: 2023/05/01 (Mon) 09:00\n");
+    expect(client.prompts[1]).toContain("Session Date: 2023/05/09 (Tue) 10:00\n");
+    expect(client.prompts[2]).toContain('Session Date: 2023/05/01 (Mon) 09:00\nSession Content:\n\n{"session_summary": "note May 1"}');
+    expect(client.prompts[2]).toContain('Session Date: 2023/05/09 (Tue) 10:00\nSession Content:\n\n{"session_summary": "note May 9"}');
+  });
+
+  it("writes reading notes with a separate note model", async () => {
+    const client = scripted(["note on tea", "note on Lot B", "Lot B", "yes"]);
+    const models: string[] = [];
+    const complete: ChatClient["complete"] = (request) => { models.push(request.model); return client.complete(request); };
+    const run = options({ benchmark: longMemEval({ cot: false, historyFormat: "json", con: true }), items: [withTurns()],
+      readerModel: "claude-opus-5-5", noteModel: "claude-haiku-5-5", client: { ...client, complete }, concurrency: 1 });
+    await runQa(run);
+    expect(models.slice(0, 3)).toEqual(["claude-haiku-5-5", "claude-haiku-5-5", "claude-opus-5-5"]);
+    const manifest = JSON.parse(readFileSync(join(run.outDir, "manifest.json"), "utf8"));
+    expect(manifest.adapter.contextSource).toBe("reading notes for retrieved sessions, ordered by session date");
+    expect(manifest.reader.notes).toMatchObject({ model: "claude-haiku-5-5", request: { max_tokens: 500 + 4096 } });
+    const summary = JSON.parse(readFileSync(join(run.outDir, "summary.json"), "utf8"));
+    expect(summary).toMatchObject({ noteModel: "claude-haiku-5-5", noteResponseModels: ["claude-haiku-5-5-snapshot"] });
+    await expect(runQa(options({ noteModel: "claude-haiku-5-5" }))).rejects.toThrow(/note model/);
+    await expect(runQaCommand("longmemeval-s", ["--note-model", "claude-haiku-5-5"])).rejects.toThrow(/needs --con/);
+    await expect(runQaCommand("longmemeval-s", ["--con", "--history-format", "json", "--note-model", " "])).rejects.toThrow(/model name/);
+  });
+
+  it("keeps finished notes in the receipt when another note call fails", async () => {
+    const [receipt] = await runQa(options({ benchmark: longMemEval({ cot: false, historyFormat: "json", con: true }),
+      items: [withTurns()], client: scripted([new Error("note failed"), "note on Lot B"]) }));
+    expect(receipt).toMatchObject({ status: "error", phase: "answer", reader: null });
+    expect(receipt.notes?.map((n) => n.output)).toEqual(["note on Lot B"]);
+  });
+
+  it("fails the question when a reasoning-model note is cut off", async () => {
+    const base = scripted(["partial", "note"]);
+    const complete: ChatClient["complete"] = async (request) => ({ ...(await base.complete(request)), truncated: true });
+    const [receipt] = await runQa(options({ benchmark: longMemEval({ cot: false, historyFormat: "json", con: true }),
+      items: [withTurns()], readerModel: "o3-mini", client: { ...base, complete } }));
+    expect(receipt).toMatchObject({ status: "error", phase: "answer", reader: null });
+    expect(receipt.notes).toHaveLength(2);
   });
 });

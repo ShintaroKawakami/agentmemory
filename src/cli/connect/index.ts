@@ -23,6 +23,7 @@ import { adapter as openhuman } from "./openhuman.js";
 import { adapter as omp } from "./omp.js";
 import { adapter as pi } from "./pi.js";
 import { adapter as qwen } from "./qwen.js";
+import { adapter as rex } from "./rex.js";
 import { adapter as warp } from "./warp.js";
 import { adapter as zed } from "./zed.js";
 
@@ -49,6 +50,7 @@ export const ADAPTERS: readonly ConnectAdapter[] = [
   pi,
   omp,
   openhuman,
+  rex,
 ];
 
 export function resolveAdapter(name: string): ConnectAdapter | null {
@@ -230,11 +232,11 @@ function summarize(
   }
 
   const wiredAny = results.some(
-    (r) => !["hermes", "hermes-agent", "openclaw", "claw", "omp", "pi"].includes(r.name) && (r.result.kind === "installed" || r.result.kind === "already-wired"),
+    (r) => !["hermes", "hermes-agent", "openclaw", "claw", "omp", "pi", "rex"].includes(r.name) && (r.result.kind === "installed" || r.result.kind === "already-wired"),
   );
   if (wiredAny) {
     p.log.info(
-      "Next: install agentmemory's 17 skills into the same agent(s) so they know when to call the tools:\n  npx skills@1.7.1 add rohitg00/agentmemory -y",
+      "Install the memory skills for your connected agents\n  npx skills@1.7.1 add rohitg00/agentmemory -y",
     );
   }
 

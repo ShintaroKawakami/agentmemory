@@ -109,7 +109,7 @@ import { assertComposePortsFree, composeCall, composeRegistryFailureMessage, com
 import { COMPOSE_WORKER_VERSIONS, composeDownTimeoutMs, composeNamespace } from "./cli/compose-project.js";
 import { legacyDockerStateMessage, type LegacyDockerEngineState } from "./cli/legacy-docker-state.js";
 import { classifyEngineProcess, describeRefusedTargets, planSignalTargets as planProcessSignals, recheckEngine, type EngineRecheck, type InspectedProcess, type ProcessIdentity, type SignalPlan, type SignalTarget } from "./cli/process-identity.js";
-import { DEFAULT_START_COMMAND, engineOnlyLines, probeWorkerConnection, shellArg, tcpPortOpen, unrecognizedServiceLines, type WorkerConnection } from "./cli/worker-connection.js";
+import { DEFAULT_START_COMMAND, engineOnlyLines, probeWorkerConnection, REDIRECT_FIX, shellArg, tcpPortOpen, unrecognizedServiceLines, type WorkerConnection } from "./cli/worker-connection.js";
 import { NO_HOOK_CAPTURE, hookCaptureMissing } from "./functions/status.js";
 import type { CaptureStatus } from "./functions/capture.js";
 
@@ -242,6 +242,8 @@ Commands:
   capture [--drain]  Show capture health: the local offline spool and the server
                      inbox (pending, retrying, dead letters). --drain sends
                      spooled observations now. --json for machine output.
+                     --from-url <old-http-url> selects a previous local spool
+                     after moving the same server to a secure AGENTMEMORY_URL.
   compression        Inspect pending or failed observation compression.
                      --session <id> or --project <name> selects the scope.
                      --agent-id <id> narrows it; --limit <N> bounds the batch.
@@ -257,7 +259,8 @@ Options:
   --help, -h         Show this help
   --verbose, -v      Show engine stderr, boot log, and diagnostic info
   --reset            Wipe ~/.agentmemory/preferences.json and re-run onboarding
-  --tools all|core   Tool visibility (default: all = ${ALL_TOOLS_COUNT} tools; core = ${CORE_TOOLS_COUNT} essentials)
+  --tools all|core   all (default) lists up to ${ALL_TOOLS_COUNT} tools with AGENTMEMORY_SLOTS=true.
+                     core lists ${CORE_TOOLS_COUNT} essentials.
   --no-engine        Skip auto-starting iii-engine
   --port <N>         Override REST port (default: 3111). Viewer (N+2) and
                      iii engine (N+46023) derive from N for side-by-side instances.
@@ -414,6 +417,7 @@ export async function discoverViewerPort(): Promise<void> {
   if (discoveredViewerPort !== null) return;
   try {
     const res = await fetch(`${getBaseUrl()}/agentmemory/livez`, {
+      redirect: "error",
       signal: AbortSignal.timeout(1000),
     });
     if (res.ok) {
@@ -1179,7 +1183,9 @@ function inspectProcess(pid: number): InspectedProcess | null {
     try {
       // Preserve the existing PowerShell CIM ExecutablePath check on Windows;
       // if CIM does not provide a path, the process is not considered owned.
-      const script = `$process = Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}'; if ($process) { @{ command = $process.CommandLine; executable = $process.ExecutablePath } | ConvertTo-Json -Compress }`;
+      // Search only Windows' own modules: a short-lived PowerShell otherwise reads
+      // every installed one each time, over 20 s with Az or AWS Tools present.
+      const script = `$env:PSModulePath = $PSHOME + '\\Modules'; $process = Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}'; if ($process) { @{ command = $process.CommandLine; executable = $process.ExecutablePath } | ConvertTo-Json -Compress }`;
       const result = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
       const processInfo = JSON.parse(result) as { command?: string; executable?: string };
       return { command: processInfo.command ?? "", executable: processInfo.executable ?? "" };
@@ -1643,6 +1649,7 @@ async function main() {
   // setups are unaffected.
   try {
     const probe = await fetch(`${getBaseUrl()}/agentmemory/livez`, {
+      redirect: "error",
       signal: AbortSignal.timeout(1500),
     });
     if (probe.ok && readEngineState()?.kind !== "compose") {
@@ -1871,6 +1878,7 @@ async function apiFetch<T = unknown>(base: string, path: string, timeoutMs = 500
   try {
     const headers: Record<string, string> = bearerHeaders(base);
     const res = await fetch(`${base}/agentmemory/${path}`, {
+      redirect: "error",
       signal: AbortSignal.timeout(timeoutMs),
       headers,
     });
@@ -1964,6 +1972,7 @@ async function runStatus() {
   if (workerMissing && !composeExplainsMissingRoutes) {
     let lines: string[];
     if (connection === "engine-only") lines = engineOnlyLines(base, recoveryStartCommand());
+    else if (connection === "redirected") lines = ["AgentMemory refused a redirect while checking worker health.", REDIRECT_FIX];
     else if (connection === "unrecognized") lines = unrecognizedServiceLines(base);
     else lines = [`A server answers at ${base}, but /agentmemory/livez and /agentmemory/health did not respond.`, "Check the agentmemory logs, then run status again."];
     p.log.error(lines.join("\n"));
@@ -2243,7 +2252,7 @@ function buildDoctorEffects(): DoctorEffects {
     },
     workerConnection: async () => {
       const connection = await probeTargetWorker(getBaseUrl());
-      if (connection === "connected" || connection === "unreachable") return connection;
+      if (connection === "connected" || connection === "unreachable" || connection === "redirected") return connection;
       return doctorTargetsManagedCompose() ? "managed-worker-down" : connection;
     },
     viewerReachable: async (timeoutMs = 2000) => {
@@ -2717,6 +2726,7 @@ async function postJsonStrict<T = unknown>(
   timeoutMs = 5000,
 ): Promise<T | null> {
   const res = await fetch(url, {
+    redirect: "error",
     method: "POST",
     headers: { "Content-Type": "application/json", ...bearerHeaders(url) },
     body: JSON.stringify(body),
@@ -2759,6 +2769,7 @@ async function seedDemoSession(
 
     try {
       const res = await fetch(url, {
+        redirect: "error",
         method: "POST",
         headers: { "Content-Type": "application/json", ...bearerHeaders(url) },
         body: JSON.stringify(payload),
@@ -3045,15 +3056,40 @@ function runCommand(
   return false;
 }
 
+function upgradeDependencySkipReason(cwd: string): string | null {
+  let manifest: {
+    name?: string;
+    dependencies?: Record<string, string>;
+    devDependencies?: Record<string, string>;
+    optionalDependencies?: Record<string, string>;
+    peerDependencies?: Record<string, string>;
+  } | null;
+  try {
+    manifest = JSON.parse(readFileSync(join(cwd, "package.json"), "utf-8").replace(/^\uFEFF/, ""));
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT"
+      ? "No package.json in current directory."
+      : "Could not read or parse package.json in current directory.";
+  }
+
+  const hasDependency = (name: string): boolean =>
+    [manifest?.dependencies, manifest?.devDependencies, manifest?.optionalDependencies, manifest?.peerDependencies]
+      .some((dependencies) => typeof dependencies?.[name] === "string");
+  if (
+    manifest?.name === "@agentmemory/agentmemory" ||
+    hasDependency("@agentmemory/agentmemory") ||
+    (hasDependency("iii-sdk") && hasDependency("@iii-dev/helpers"))
+  ) {
+    return null;
+  }
+  return "package.json in current directory does not identify an agentmemory project.";
+}
+
 async function runUpgrade() {
   p.intro("agentmemory upgrade");
 
   const cwd = process.cwd();
-  const hasPackageJson = existsSync(join(cwd, "package.json"));
-  const hasPnpmLock = existsSync(join(cwd, "pnpm-lock.yaml"));
-
-  const pnpmBin = whichBinary("pnpm");
-  const npmBin = whichBinary("npm");
+  const skipReason = upgradeDependencySkipReason(cwd);
 
   p.log.info(`Working directory: ${cwd}`);
   const requireSuccess = (ok: boolean, label: string): void => {
@@ -3063,7 +3099,10 @@ async function runUpgrade() {
     }
   };
 
-  if (hasPackageJson) {
+  if (skipReason === null) {
+    const hasPnpmLock = existsSync(join(cwd, "pnpm-lock.yaml"));
+    const pnpmBin = whichBinary("pnpm");
+    const npmBin = whichBinary("npm");
     const usePnpm = !!pnpmBin && hasPnpmLock;
     if (usePnpm && pnpmBin) {
       const installOk = runCommand(pnpmBin, ["install"], {
@@ -3103,7 +3142,7 @@ async function runUpgrade() {
       p.log.warn("No package manager found (pnpm/npm). Skipping JS dependency upgrade.");
     }
   } else {
-    p.log.warn("No package.json in current directory. Skipping JS dependency upgrade.");
+    p.log.warn(`${skipReason} Skipping JS dependency upgrade.`);
   }
 
   const upgradeEngine = await p.confirm({
@@ -3568,6 +3607,7 @@ async function runImportJsonl(): Promise<void> {
   let probeDetail = "";
   try {
     const probe = await fetch(`${base}/agentmemory/livez`, {
+      redirect: "error",
       signal: AbortSignal.timeout(2000),
     });
     probeOk = probe.ok;
@@ -3599,6 +3639,7 @@ async function runImportJsonl(): Promise<void> {
 
   try {
     const res = await fetch(`${base}/agentmemory/replay/import-jsonl`, {
+      redirect: "error",
       method: "POST",
       headers,
       body: JSON.stringify(body),
