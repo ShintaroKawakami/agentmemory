@@ -51,7 +51,7 @@ export function coverage(hits: string[], gold: readonly string[], tokenizer: Tok
 }
 
 type Coverage = ReturnType<typeof coverage>;
-export type Outcome = { id: string; previous: Coverage; candidate: Coverage };
+export type Outcome = { id: string; previous?: Coverage; candidate: Coverage };
 
 const turn = z.object({ speaker: z.string(), text: z.string(), dia_id: z.string(), blip_caption: z.string().optional() });
 const sample = z.object({
@@ -94,7 +94,7 @@ export function conversationCases(path: string) {
   return { digest, cases };
 }
 
-export function replayTurns(path: string, Previous: typeof EvidenceIndex, tokenizer: Tokenizer) {
+export function replayTurns(path: string, Previous: typeof EvidenceIndex | undefined, tokenizer: Tokenizer) {
   const { cases, digest } = conversationCases(path);
   const results: Outcome[] = [];
   for (const [user, sessions, questions] of cases) {
@@ -103,13 +103,12 @@ export function replayTurns(path: string, Previous: typeof EvidenceIndex, tokeni
       return { id: session, session, messages, createdAt: new Date(messages[0].timestamp).toISOString(),
         author: sha(user).slice(0, 20), fingerprint: sha(JSON.stringify(messages)) };
     });
-    const previous = new Previous(records);
+    const previous = Previous && new Previous(records);
     const candidate = new EvidenceIndex(records);
     for (const [id, question, gold] of questions) {
       const retrieve = (index: EvidenceIndex) => index.search(stripPrivateData(question), 100, true).map(p => p.content);
-      const before = retrieve(previous);
-      const after = retrieve(candidate);
-      results.push({ id, previous: coverage(before, gold, tokenizer), candidate: coverage(after, gold, tokenizer) });
+      results.push({ id, candidate: coverage(retrieve(candidate), gold, tokenizer),
+        ...(previous && { previous: coverage(retrieve(previous), gold, tokenizer) }) });
     }
   }
   return { digest, results };

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual, parseArgs } from "node:util";
@@ -16,7 +16,7 @@ import * as search from "../src/functions/search.js";
 import { SearchIndex } from "../src/state/search-index.js";
 import { hotpotSample, replayPassages, savedMemory } from "./benchmark-hotpot.js";
 import { replayTurns, studyTokenizer, tokenizerRevision } from "./benchmark-passages.js";
-import { archivedPanels, matchedPanels, measuredPanel, previousTag, render, type Panel } from "./benchmark-charts.js";
+import { archivedPanels, assertNoRegression, matchedPanels, measuredPanel, previousTag, render, type Panel } from "./benchmark-charts.js";
 
 function lexical(name: string, Index: typeof SearchIndex): Adapter<SearchIndex> {
   let last: { sessions: Session[]; index: SearchIndex } | undefined;
@@ -56,29 +56,35 @@ const sqlite: Adapter<DatabaseSync> = {
 };
 
 const git = (...args: string[]) => execFileSync("git", args, { encoding: "utf8" }).trim();
-const tag = previousTag(git("tag", "--merged", "HEAD^1", "--sort=-version:refname").split("\n"));
-const baseline = git("rev-parse", tag + "^{commit}");
+const { values } = parseArgs({ options: {
+  base: { type: "string" }, full: { type: "boolean" }, out: { type: "string", default: "eval/reports/ci" },
+} });
+if (values.base !== undefined && !/^[0-9a-f]{40}$/.test(values.base)) throw new Error("Expected an exact PR base SHA");
+const tag = values.base ? "PR base" : previousTag(git("tag", "--merged", "HEAD^1", "--sort=-version:refname").split("\n"));
+const baseline = git("rev-parse", (values.base ?? tag) + "^{commit}");
 const candidate = git("rev-parse", "HEAD");
 const dirty = Boolean(git("status", "--porcelain"));
-const { values } = parseArgs({ options: { full: { type: "boolean" }, out: { type: "string", default: "eval/reports/ci" } } });
 const output = resolve(values.out);
 mkdirSync(resolve("eval/reports"), { recursive: true });
 mkdirSync(output);
 const source = mkdtempSync(resolve("eval/reports/release-"));
 
 async function benchmark(Index: typeof SearchIndex, priorSearch: typeof search,
-  Previous: typeof import("../src/functions/evidence.js").EvidenceIndex) {
+  Previous: typeof import("../src/functions/evidence.js").EvidenceIndex | undefined) {
   if (process.env.RERANK_ENABLED === "true") throw new Error("Unset RERANK_ENABLED for deterministic retrieval");
   const lexicalAdapters = [lexical("previous", Index), lexical("candidate", SearchIndex), sqlite];
   const panels: Panel[] = [];
 
-  async function run(id: string, name: string, questions: Question[], datasetFiles: string[], adapters: Adapter[] = lexicalAdapters) {
+  async function run(id: string, name: string, expected: number, questions: Question[], datasetFiles: string[],
+    adapters: Adapter[] = lexicalAdapters) {
+    if (questions.length !== expected) throw new Error(`Incomplete ${name} workload: ${questions.length}/${expected}`);
     const dir = join(output, id);
     await runEvaluation({ benchmark: id, questions, adapters, k: 5, outDir: dir, datasetFiles,
       config: { tag, baseline, candidate, sqlite: process.versions.sqlite,
         retrieval: id === "hotpot" ? "mem::search on one saved memory per article" : "SearchIndex on whole sessions" } });
     const paired = compareRuns(dir, "previous", dir, "candidate");
     const control = compareRuns(dir, "previous", dir, "sqlite");
+    if (paired.totals.scored + paired.totals.unscorable !== expected) throw new Error(`Incomplete ${name} comparison`);
     panels.push(measuredPanel(name, tag, paired.totals, control.totals));
     if (id === "locomo") {
       panels.push(measuredPanel("LoCoMo multi-hop", tag, paired.byType["multi-hop"], control.byType["multi-hop"]));
@@ -89,22 +95,22 @@ async function benchmark(Index: typeof SearchIndex, priorSearch: typeof search,
   const files = ["sessions", "queries"].map(file => "eval/data/coding-agent-life-v1/" + file + ".json");
   const sessions: Session[] = JSON.parse(readFileSync(files[0], "utf8"));
   const queries: Omit<Question, "haystack">[] = JSON.parse(readFileSync(files[1], "utf8"));
-  await run("coding", "Coding Agent Life", queries.map(q => isolateQuestion({ ...q, haystack: sessions })), files);
+  await run("coding", "Coding Agent Life", 15, queries.map(q => isolateQuestion({ ...q, haystack: sessions })), files);
 
   const pin = { download: true, allowUnpinned: false };
   const locomo = await ensureDataset(LOCOMO10, LOCOMO10.defaultPath, pin);
   const items = loadLocomo(locomo.path, { includeAdversarial: false });
   const scorable = items.filter(q => q.goldSessionIds.length && !q.unresolvedEvidence?.length);
-  await run("locomo", "LoCoMo", scorable, [locomo.path]);
+  await run("locomo", "LoCoMo", 1534, scorable, [locomo.path]);
 
   const hotpot = await hotpotSample();
-  await run("hotpot", "HotpotQA · articles", hotpot.questions, [hotpot.path], [
+  await run("hotpot", "HotpotQA · articles", 200, hotpot.questions, [hotpot.path], [
     savedMemory("previous", priorSearch), savedMemory("candidate", search), sqlite,
   ]);
 
   if (values.full) {
     const long = await ensureDataset(LONGMEMEVAL_S, LONGMEMEVAL_S.defaultPath, pin);
-    await run("longmemeval", "LongMemEval-S", loadLongMemEval(long.path), [long.path]);
+    await run("longmemeval", "LongMemEval-S", 500, loadLongMemEval(long.path), [long.path]);
   }
 
   const archive = readFileSync("website/public/comparison-runs.json", "utf8");
@@ -114,6 +120,10 @@ async function benchmark(Index: typeof SearchIndex, priorSearch: typeof search,
   const articles = await replayPassages(hotpot.path, priorSearch, search, tokenizer);
   const turns = replayTurns(locomo.path, Previous, tokenizer);
   const { cited } = articles;
+  if (cited.length !== articles.results.length || cited.some((row, i) =>
+    row.id !== articles.results[i].id || typeof row.previous !== "boolean" || typeof row.candidate !== "boolean")) {
+    throw new Error("Incomplete cited HotpotQA results");
+  }
   const packetPanel: Panel = {
     title: "HotpotQA · Cited JSON · 200 tokens", n: cited.length,
     delta: cited.filter(r => r.candidate && !r.previous).length + " gained · " +
@@ -122,7 +132,7 @@ async function benchmark(Index: typeof SearchIndex, priorSearch: typeof search,
       { label: tag, hits: cited.filter(r => r.previous).length }],
   };
   const matched = [packetPanel, ...matchedPanels(tag, "hotpot", articles.results, published),
-    ...matchedPanels(tag, "locomo", turns.results, published)];
+    ...matchedPanels(tag, "locomo", turns.results, published, Boolean(Previous))];
   writeFileSync(join(output, "passages.json"), JSON.stringify({
     tag, baseline, candidate, dirty, tokenizerRevision, hotpot: articles, locomo: turns,
   }, null, 2));
@@ -132,6 +142,7 @@ async function benchmark(Index: typeof SearchIndex, priorSearch: typeof search,
   writeFileSync(join(output, "summary.md"), summary);
   writeFileSync(join(output, "comparison-runs.json"), archive);
   console.log(summary);
+  if (values.base) assertNoRegression(tag, [...panels, ...matched]);
 }
 
 try {
@@ -140,8 +151,15 @@ try {
   execFileSync("tar", ["-xf", "-", "-C", source], { input: archive });
   const release = await import(pathToFileURL(join(source, "src/state/search-index.ts")).href);
   const priorSearch = await import(pathToFileURL(join(source, "src/functions/search.ts")).href);
-  const priorEvidence = await import(pathToFileURL(join(source, "src/functions/evidence.ts")).href);
-  await benchmark(release.SearchIndex, priorSearch, priorEvidence.EvidenceIndex);
+  const evidencePath = join(source, "src/functions/evidence.ts");
+  // Restore paired turn results automatically once the PR base ships EvidenceIndex.
+  const priorEvidence = existsSync(evidencePath) || !values.base
+    ? await import(pathToFileURL(evidencePath).href)
+    : undefined;
+  if (priorEvidence && typeof priorEvidence.EvidenceIndex !== "function") {
+    throw new Error("Baseline evidence module does not export EvidenceIndex");
+  }
+  await benchmark(release.SearchIndex, priorSearch, priorEvidence?.EvidenceIndex);
 } finally {
   rmSync(source, { recursive: true, force: true });
 }

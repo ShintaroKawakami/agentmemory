@@ -27,13 +27,20 @@ jobs:
           node-version: 24
           package-manager-cache: false
       - run: npm install --legacy-peer-deps --ignore-scripts --no-audit --no-fund
-      - name: Compare the same questions against the preceding stable tag
+      - name: Compare the same questions against the base revision
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         shell: bash
         run: |
           args=()
-          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then args+=(--full); fi
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            args+=(--base "${PR_BASE_SHA:?Missing PR base SHA}")
+          else
+            args+=(--full)
+          fi
           node --import tsx scripts/benchmark-ci.ts "${args[@]}"
       - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && hashFiles('eval/reports/ci/summary.md') != '' }}
         id: charts
         with:
           name: retrieval-${{ github.sha }}-${{ github.run_attempt }}
@@ -50,7 +57,8 @@ jobs:
             eval/reports/ci/*/scores.ndjson
           if-no-files-found: error
           retention-days: 30
-      - name: Show charts and paired results
+      - name: Show charts and measured results
+        if: ${{ !cancelled() && steps.charts.outcome == 'success' }}
         env:
           ARTIFACT_URL: ${{ steps.charts.outputs.artifact-url }}
         run: |

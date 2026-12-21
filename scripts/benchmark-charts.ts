@@ -10,6 +10,16 @@ export function previousTag(tagsByVersion: string[]) {
 
 type Score = { label: string; hits: number };
 export type Panel = { title: string; n: number; scores: Score[]; delta?: string };
+export function assertNoRegression(tag: string, panels: Panel[]) {
+  const regressions = panels.flatMap(({ title, n, scores }) => {
+    const before = scores.find(score => score.label === tag);
+    const after = scores.find(score => score.label === "Candidate");
+    return before && after && after.hits < before.hits
+      ? [`${title}: ${before.hits}/${n} → ${after.hits}/${n}`] : [];
+  });
+  if (regressions.length) throw new Error("Retrieval regression:\n" + regressions.join("\n"));
+}
+
 type Totals = { scored: number; baseline: number; candidate: number; gains: number; regressions: number };
 
 export function measuredPanel(title: string, tag: string, a: Totals, b: Totals): Panel {
@@ -67,7 +77,7 @@ const studies = {
   locomo: { title: "LoCoMo", n: 1531, sha: "8e1548702055b3e18c4001ba381fb9bbc6a7c922c5eaede9a00f92218f719c0c" },
 };
 
-export function matchedPanels(tag: string, name: keyof typeof studies, results: Outcome[], archive: unknown): Panel[] {
+export function matchedPanels(tag: string, name: keyof typeof studies, results: Outcome[], archive: unknown, paired = true): Panel[] {
   // The embedded score hashes describe the upstream files, not this aggregate.
   const digest = createHash("sha256").update(JSON.stringify(archive)).digest("hex");
   if (digest !== "049d3de013fe70e58a5aaf4e753f24c2d5f287fbe41a143d3c9a2d6449bfa423") {
@@ -83,12 +93,18 @@ export function matchedPanels(tag: string, name: keyof typeof studies, results: 
   return (["five", "compact", "short", "long"] as const).map(cutoff => {
     const peers = cutoff === "compact" ? [] : (["mem0", "hindsight", "supermemory", "langgraph", "sqlite"] as const)
       .map(key => ({ label: systems[key] + " (archived)", hits: view.original[cutoff][key].hits }));
-    const gains = results.filter(r => r.candidate[cutoff] && !r.previous[cutoff]).length;
-    const losses = results.filter(r => r.previous[cutoff] && !r.candidate[cutoff]).length;
+    if (results.some(r => typeof r.candidate?.[cutoff] !== "boolean" ||
+      (paired ? typeof r.previous?.[cutoff] !== "boolean" : r.previous !== undefined))) {
+      throw new Error(`Incomplete ${title} measurement at ${cutoff}`);
+    }
+    const gains = results.filter(r => r.candidate[cutoff] && !r.previous?.[cutoff]).length;
+    const losses = results.filter(r => r.previous?.[cutoff] && !r.candidate[cutoff]).length;
+    const prior = paired ? [{ label: tag, hits: results.filter(r => r.previous?.[cutoff]).length }] : [];
     return {
-      title: title + " · " + names[cutoff], n, delta: gains + " gained · " + losses + " lost vs " + tag,
+      title: title + " · " + names[cutoff], n, delta: paired ? gains + " gained · " + losses + " lost vs " + tag
+        : "旧版との差は測定不能（比較元に機能が無い）",
       scores: [{ label: "Candidate", hits: results.filter(r => r.candidate[cutoff]).length },
-        { label: tag, hits: results.filter(r => r.previous[cutoff]).length }, ...peers].sort((a, b) => b.hits - a.hits),
+        ...prior, ...peers].sort((a, b) => b.hits - a.hits),
     };
   });
 }
@@ -133,17 +149,17 @@ export function render(live: Panel[], history: ReturnType<typeof archivedPanels>
     "All sources in the top five · Saved-memory search on HotpotQA rows 6000 to 6199 · BM25 on other sets", live);
   md.push("LoCoMo multi-hop is a subset. The candidate and baseline share the same scoring code. No answers were generated.", "");
   if (matched) {
-    section("Matched passage coverage", "Original order · AgentMemory rerun · Local peers from " + history.date + " · 200 tokens compares the two builds only", matched);
+    section("Matched passage coverage", "Original order · AgentMemory rerun · Local peers from " + history.date + " · 200-token panels omit archived peers", matched);
     md.push("Cited JSON uses the same candidate packer over each revision’s top five and charges for IDs and offsets. " +
-      "Raw budgets take the original passage prefix. The release did not ship the new packer.", "",
-      "These samples informed development. We reran both AgentMemory revisions on the same turns and passages. " +
+      "Raw budgets take the original passage prefix.", "",
+      "These samples informed development. Paired scores use the same questions and scoring. " +
       "Peer bars use the archived local configurations. Supermemory Local used BGE-small and chunk search. " +
       "See comparison-runs.json for version and configuration details.", "");
   } else {
     section(`Archived peer results · ${history.date} · ${history.revision.slice(0, 8)}`,
       "Historical builds only · All required text within each cutoff · Original rankings · Separate samples and metric", history.panels);
   }
-  md.push("Download the benchmark artifact for the SVG, historical chart, dataset fingerprints and paired outcomes.", "");
+  md.push("Download the benchmark artifact for the SVG, historical chart, dataset fingerprints and measured outcomes.", "");
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="960" height="${y + 24}" viewBox="0 0 960 ${y + 24}" font-family="system-ui, sans-serif" role="img">
 <title>Retrieval coverage with archived local peers labeled</title>
 <rect width="100%" height="100%" fill="white"/>
