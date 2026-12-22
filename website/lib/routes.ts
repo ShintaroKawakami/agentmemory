@@ -1,4 +1,6 @@
+import { AGENTS, agentPath } from "./site";
 import { COMPETITORS } from "./compare";
+import { FEED_PATH, POSTS, RESEARCH_CATALOG, postPath, researchPaths } from "./research";
 
 export interface SitePage {
   path: string;
@@ -12,6 +14,7 @@ export const PAGES: SitePage[] = [
   { path: "/how-it-works", priority: 0.8, changeFrequency: "monthly" },
   { path: "/use-cases", priority: 0.8, changeFrequency: "monthly" },
   { path: "/agents", priority: 0.8, changeFrequency: "monthly" },
+  ...AGENTS.map((agent) => ({ path: agentPath(agent), priority: 0.6, changeFrequency: "monthly" as const })),
   { path: "/security", priority: 0.7, changeFrequency: "monthly" },
   { path: "/privacy", priority: 0.5, changeFrequency: "monthly" },
   { path: "/about", priority: 0.5, changeFrequency: "monthly" },
@@ -19,7 +22,12 @@ export const PAGES: SitePage[] = [
   { path: "/changelog", priority: 0.7, changeFrequency: "weekly" },
   { path: "/vs", priority: 0.6, changeFrequency: "monthly" },
   ...COMPETITORS.map((c) => ({ path: `/vs/${c.slug}`, priority: 0.6, changeFrequency: "monthly" as const })),
+  ...researchPaths()
+    .filter((path) => !POSTS.some((p) => p.canonicalUrl && postPath(p) === path))
+    .map((path) => ({ path, priority: path === "/research" ? 0.7 : 0.6, changeFrequency: "monthly" as const })),
 ];
+
+const EXTERNAL_CANONICAL_PAGES = POSTS.filter((p) => p.canonicalUrl).map(postPath);
 
 const NON_PAGE_ROUTES = [
   "/opengraph-image",
@@ -28,10 +36,19 @@ const NON_PAGE_ROUTES = [
   "/og/docs",
   "/.well-known/api-catalog",
   "/openapi.json",
+  "/agents.json",
+  "/benchmark-runs.json",
+  "/multi-hop-evidence.json",
+  "/comparison-runs.json",
+  "/retrieval-0.9.37.json",
+  "/locomo-overlap-2026-12-12.json",
+  "/index.md",
   "/llms.txt",
   "/llms-full.txt",
   "/robots.txt",
   "/sitemap.xml",
+  FEED_PATH,
+  RESEARCH_CATALOG,
 ];
 
-export const KNOWN_PATHS = new Set([...PAGES.map((p) => p.path), ...NON_PAGE_ROUTES]);
+export const KNOWN_PATHS = new Set([...PAGES.map((p) => p.path), ...EXTERNAL_CANONICAL_PAGES, ...NON_PAGE_ROUTES]);

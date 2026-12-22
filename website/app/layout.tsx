@@ -1,8 +1,8 @@
 import type { Metadata, Viewport } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
-import { SITE_URL } from "@/lib/site";
-import { SITE_DESCRIPTION as description, homeOpenGraph } from "@/lib/seo";
+import { SITE_ICON, SITE_URL } from "@/lib/site";
+import { SITE_DESCRIPTION as description, SITE_TITLE, homeOpenGraph } from "@/lib/seo";
 
 const sans = Geist({
   subsets: ["latin"],
@@ -19,27 +19,27 @@ const mono = Geist_Mono({
 export const metadata: Metadata = {
   metadataBase: new URL(SITE_URL),
   title: {
-    default: "agentmemory: persistent memory for AI coding agents",
+    default: SITE_TITLE,
     template: "%s · agentmemory",
   },
   description,
   alternates: { canonical: "/" },
   icons: {
-    icon: [{ url: "/icon.svg", type: "image/svg+xml" }],
-    apple: "/icon.svg",
+    icon: [{ url: SITE_ICON, type: "image/svg+xml" }],
+    apple: SITE_ICON,
   },
   openGraph: homeOpenGraph(),
   twitter: {
     card: "summary_large_image",
-    title: "agentmemory",
+    title: SITE_TITLE,
     description,
   },
 };
 
 export const viewport: Viewport = {
   themeColor: [
-    { media: "(prefers-color-scheme: light)", color: "#fafafa" },
-    { media: "(prefers-color-scheme: dark)", color: "#0a0a0a" },
+    { media: "(prefers-color-scheme: light)", color: "#faf9f6" },
+    { media: "(prefers-color-scheme: dark)", color: "#181917" },
   ],
   width: "device-width",
   initialScale: 1,
@@ -55,7 +55,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         <link rel="alternate" type="text/plain" href="/llms.txt" title="llms.txt" />
         <link rel="api-catalog" href="/.well-known/api-catalog" />
       </head>
-      <body>{children}</body>
+      <body id="page-start">{children}</body>
     </html>
   );
 }

@@ -7,6 +7,7 @@ import {
   loadFallbackConfig,
   embeddingOptInHint,
   loadClaudeBridgeConfig,
+  loadAgentScope,
   loadTeamConfig,
   loadSnapshotConfig,
   isGraphExtractionEnabled,
@@ -28,9 +29,11 @@ import {
 import {
   createProvider,
   createFallbackProvider,
+  extractionProviderIdentity,
   createEmbeddingProvider,
   createImageEmbeddingProvider,
 } from "./providers/index.js";
+import { fingerprintId } from "./state/schema.js";
 import { StateKV } from "./state/kv.js";
 import { assertStateReady, waitForStateReady } from "./state/state-readiness.js";
 import { VectorIndex } from "./state/vector-index.js";
@@ -80,6 +83,7 @@ import { registerSmartSearchFunction } from "./functions/smart-search.js";
 import { registerRecentSearchesSweepFunction } from "./functions/recent-searches-sweep.js";
 import { registerSessionSweepFunction } from "./functions/session-sweep.js";
 import { FINALIZE_TICK_MS, registerSessionFinalizeFunction } from "./functions/session-finalize.js";
+import { nameOlderSessions } from "./functions/session-title.js";
 import { registerProfileFunction } from "./functions/profile.js";
 import { registerAutoForgetFunction } from "./functions/auto-forget.js";
 import { registerExportImportFunction } from "./functions/export-import.js";
@@ -90,6 +94,7 @@ import { registerGraphIndexMigrationFunctions } from "./state/graph-index-migrat
 import { GRAPH_COMPACT_BOOT_DELAY_MS, runGraphCompactOnBoot, setGraphCompactBootDisabled } from "./functions/graph-compact-boot.js";
 import { registerGraphImportFunction } from "./functions/graph-import.js";
 import { registerConsolidationPipelineFunction } from "./functions/consolidation-pipeline.js";
+import { registerWorkspaceFunction } from "./functions/workspace.js";
 import { registerTeamFunction } from "./functions/team.js";
 import { registerGovernanceFunction } from "./functions/governance.js";
 import { registerSnapshotFunction } from "./functions/snapshot.js";
@@ -126,7 +131,7 @@ import { registerApiTriggers } from "./triggers/api.js";
 import { registerEventTriggers } from "./triggers/events.js";
 import { registerViewerStreamTriggers } from "./triggers/viewer-streams.js";
 import { registerViewerSse } from "./triggers/viewer-sse.js";
-import { registerMcpEndpoints } from "./mcp/server.js";
+import { registerMcpEndpoints, registerWorkspaceMcp } from "./mcp/server.js";
 import { getAllTools } from "./mcp/tools-registry.js";
 import { startViewerServer } from "./viewer/server.js";
 import { MetricsStore } from "./eval/metrics-store.js";
@@ -217,7 +222,7 @@ async function main() {
       ? createFallbackProvider(config.provider, fallbackConfig)
       : createProvider(config.provider);
 
-  const embeddingProvider = createEmbeddingProvider();
+  const embeddingProvider = await createEmbeddingProvider();
   const imageEmbeddingProvider = createImageEmbeddingProvider();
 
   bootLog(`Starting worker v${VERSION}...`);
@@ -299,7 +304,7 @@ async function main() {
 
   registerPrivacyFunction(sdk);
   registerObserveFunction(sdk, kv, dedupMap, config.maxObservationsPerSession);
-  const capture = registerCaptureFunctions(sdk, kv, { restPort: config.restPort });
+  const capture = registerCaptureFunctions(sdk, kv, { restPort: config.restPort, secret });
   registerImageQuotaCleanup(sdk, kv);
   registerVisionSearchFunctions(sdk, kv, imageEmbeddingProvider);
   if (isSlotsEnabled()) {
@@ -320,6 +325,13 @@ async function main() {
     })
     .catch((err) => {
       console.warn(`[agentmemory] Failed to rebuild session index at boot:`, err);
+    })
+    .then(() => nameOlderSessions(kv))
+    .then((named) => {
+      if (named > 0) bootLog(`Named ${named} older sessions from their prompts`);
+    })
+    .catch((err) => {
+      console.warn(`[agentmemory] Failed to name older sessions at boot:`, err);
     });
   registerSummarizeFunction(sdk, kv, provider, metricsStore);
   registerMigrateFunction(sdk, kv);
@@ -353,7 +365,13 @@ async function main() {
     `Knowledge graph: structural extraction on (LLM relations ${isGraphExtractionEnabled() ? "enabled" : "off"})`,
   );
 
-  registerConsolidationPipelineFunction(sdk, kv, provider);
+  const teamConfig = loadTeamConfig();
+  const extractionIdentity = fingerprintId("extract", JSON.stringify({
+    provider: extractionProviderIdentity(config.provider, fallbackConfig),
+    agent: loadAgentScope(),
+    team: teamConfig,
+  }));
+  registerConsolidationPipelineFunction(sdk, kv, provider, extractionIdentity);
   bootLog(`Consolidation pipeline: registered (CONSOLIDATION_ENABLED=${isConsolidationEnabled() ? "true" : "false"})`);
 
   if (isAutoCompressEnabled()) {
@@ -376,7 +394,7 @@ async function main() {
     );
   }
 
-  const teamConfig = loadTeamConfig();
+  registerWorkspaceFunction(sdk, kv);
   if (teamConfig) {
     registerTeamFunction(sdk, kv, teamConfig);
     bootLog(
@@ -473,6 +491,7 @@ async function main() {
   registerViewerStreamTriggers(sdk, kv, { secret, metricsStore, provider });
   registerViewerSse(sdk);
   registerMcpEndpoints(sdk, kv, secret);
+  registerWorkspaceMcp(sdk, secret);
 
   const healthMonitor = registerHealthMonitor(sdk, kv);
 
@@ -656,7 +675,7 @@ async function main() {
     `Ready. ${embeddingProvider ? "Triple-stream (BM25+Vector+Graph)" : "BM25+Graph"} search active.`,
   );
   bootLog(
-    `REST API: 148 endpoints at http://localhost:${config.restPort}/agentmemory/*`,
+    `REST API: 149 endpoints at http://localhost:${config.restPort}/agentmemory/*`,
   );
   bootLog(
     `MCP surface (opt-in via \`npx @agentmemory/mcp\`): ${getAllTools().length} tools · 6 resources · 3 prompts`,

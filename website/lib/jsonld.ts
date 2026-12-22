@@ -1,4 +1,5 @@
-import { CLI_BIN, CONTACT_URL, MAINTAINER, NPM_PACKAGE, NPM_URL, REPO_URL, SITE_URL } from "./site";
+import { CLI_BIN, CONTACT_URL, MAINTAINER, NPM_PACKAGE, NPM_URL, REPO_URL, SITE_ICON, SITE_URL } from "./site";
+import { POSTS, RESEARCH_DESCRIPTION, categoryLabel, postAuthor, postUrl, type Post } from "./research";
 
 export const KEYWORDS = [
   "agentmemory",
@@ -6,9 +7,14 @@ export const KEYWORDS = [
   "persistent memory for AI coding agents",
   "AI coding agent memory",
   "MCP memory server",
+  "AI agent memory benchmarks",
+  "multi-hop retrieval",
+  "HotpotQA evidence coverage",
+  "LoCoMo conversation recall",
   "Claude Code memory",
   "Codex CLI memory",
-  "Cursor memory",
+  "Grok Build memory",
+  "Antigravity CLI memory",
   "local-first memory",
   "long-term memory for LLM agents",
 ];
@@ -26,7 +32,7 @@ export function homeJsonLd(version: string, description: string) {
         "@id": ORG_ID,
         name: "agentmemory",
         url: SITE_URL,
-        logo: `${SITE_URL}/logo.svg`,
+        logo: `${SITE_URL}${SITE_ICON}`,
         sameAs,
         contactPoint: {
           "@type": "ContactPoint",
@@ -81,6 +87,48 @@ export function homeJsonLd(version: string, description: string) {
         targetProduct: { "@id": APP_ID },
       },
     ],
+  };
+}
+
+function blogPosting(post: Post) {
+  const author = postAuthor(post);
+  const url = post.canonicalUrl ?? postUrl(post);
+  return {
+    "@type": "BlogPosting",
+    "@id": `${postUrl(post)}#article`,
+    headline: post.title,
+    description: post.dek,
+    datePublished: post.date,
+    articleSection: post.categories.map(categoryLabel),
+    isPartOf: { "@id": `${SITE_URL}/research#blog` },
+    isAccessibleForFree: true,
+    encoding: { "@type": "MediaObject", encodingFormat: "text/markdown", contentUrl: postUrl(post) + ".md" },
+    citation: post.references.map(r => new URL(r.href, SITE_URL).href),
+    url,
+    mainEntityOfPage: url,
+    inLanguage: "en",
+    keywords: post.tags.join(", "),
+    author: { "@type": "Person", name: author.name, url: author.url },
+    publisher: { "@type": "Organization", "@id": ORG_ID, name: "agentmemory", url: SITE_URL },
+    ...(post.basedOn ? { isBasedOn: post.basedOn.map((s) => s.href) } : {}),
+  };
+}
+
+export function blogPostingJsonLd(post: Post) {
+  return { "@context": "https://schema.org", ...blogPosting(post) };
+}
+
+export function blogJsonLd() {
+  return {
+    "@context": "https://schema.org",
+    "@type": "Blog",
+    "@id": `${SITE_URL}/research#blog`,
+    name: "agentmemory research",
+    description: RESEARCH_DESCRIPTION,
+    url: `${SITE_URL}/research`,
+    inLanguage: "en",
+    publisher: { "@type": "Organization", "@id": ORG_ID, name: "agentmemory", url: SITE_URL },
+    blogPost: POSTS.map(blogPosting),
   };
 }
 
