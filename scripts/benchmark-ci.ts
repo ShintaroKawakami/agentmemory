@@ -18,7 +18,7 @@ import * as search from "../src/functions/search.js";
 import { SearchIndex } from "../src/state/search-index.js";
 import { hotpotSample, replayPassages, savedMemory } from "./benchmark-hotpot.js";
 import { replayTurns, studyTokenizer, tokenizerRevision } from "./benchmark-passages.js";
-import { archivedPanels, matchedPanels, measuredPanel, previousTag, render, type Panel } from "./benchmark-charts.js";
+import { archivedPanels, assertNoRegression, matchedPanels, measuredPanel, previousTag, render, type Panel } from "./benchmark-charts.js";
 
 function lexical(name: string, Index: typeof SearchIndex): Adapter<SearchIndex> {
   let last: { sessions: Session[]; index: SearchIndex } | undefined;
@@ -79,7 +79,7 @@ writeFileSync(join(output, "summary.md"), [
 const source = mkdtempSync(resolve("eval/reports/release-"));
 
 async function benchmark(Index: typeof SearchIndex, priorSearch: typeof search,
-  Previous: typeof import("../src/functions/evidence.js").EvidenceIndex) {
+  Previous: typeof import("../src/functions/evidence.js").EvidenceIndex | undefined) {
   if (process.env.RERANK_ENABLED === "true") throw new Error("Unset RERANK_ENABLED for deterministic retrieval");
   const lexicalAdapters = [lexical("previous", Index), lexical("candidate", SearchIndex), sqlite];
   const panels: Panel[] = [];
@@ -87,7 +87,8 @@ async function benchmark(Index: typeof SearchIndex, priorSearch: typeof search,
   let breakdown = "";
   await runHandlerSmoke();
 
-  async function run(id: string, name: string, questions: Question[], datasetFiles: string[], adapters: Adapter[] = lexicalAdapters) {
+  async function run(id: string, name: string, expected: number, questions: Question[], datasetFiles: string[], adapters: Adapter[] = lexicalAdapters) {
+    if (questions.length !== expected) throw new Error(`Incomplete ${name} workload: ${questions.length}/${expected}`);
     const dir = join(output, id);
     await runEvaluation({ benchmark: id, questions, adapters, k: 5, outDir: dir, datasetFiles,
       config: { tag, baseline, candidate, sqlite: process.versions.sqlite,
@@ -96,6 +97,11 @@ async function benchmark(Index: typeof SearchIndex, priorSearch: typeof search,
     const control = compareRuns(dir, "previous", dir, "sqlite");
     if (id === "longmemeval") breakdown = longMemEvalTable(paired.byType);
     for (const row of paired.lostSources) losses.push(id + "/" + row.id);
+    const { scored, unscorable } = paired.totals;
+    if (scored + unscorable !== expected || (values.base && scored !== expected)) {
+      throw new Error(`Incomplete ${name} comparison: ${scored}/${expected} scored, ${unscorable} unscorable`);
+    }
+
     panels.push(measuredPanel(name, tag, paired.totals, control.totals));
     if (id === "locomo") {
       panels.push(measuredPanel("LoCoMo multi-hop", tag, paired.byType["multi-hop"], control.byType["multi-hop"]));
@@ -106,16 +112,16 @@ async function benchmark(Index: typeof SearchIndex, priorSearch: typeof search,
   const files = ["sessions", "queries"].map(file => "eval/data/coding-agent-life-v1/" + file + ".json");
   const sessions: Session[] = JSON.parse(readFileSync(files[0], "utf8"));
   const queries: Omit<Question, "haystack">[] = JSON.parse(readFileSync(files[1], "utf8"));
-  await run("coding", "Coding Agent Life", queries.map(q => isolateQuestion({ ...q, haystack: sessions })), files);
+  await run("coding", "Coding Agent Life", 15, queries.map(q => isolateQuestion({ ...q, haystack: sessions })), files);
 
   const pin = { download: true, allowUnpinned: false };
   const locomo = await ensureDataset(LOCOMO10, LOCOMO10.defaultPath, pin);
   const items = loadLocomo(locomo.path, { includeAdversarial: false });
   const scorable = items.filter(q => q.goldSessionIds.length && !q.unresolvedEvidence?.length);
-  await run("locomo", "LoCoMo", scorable, [locomo.path]);
+  await run("locomo", "LoCoMo", 1534, scorable, [locomo.path]);
 
   const hotpot = await hotpotSample();
-  await run("hotpot", "HotpotQA · articles", hotpot.questions, [hotpot.path], [
+  await run("hotpot", "HotpotQA · articles", 200, hotpot.questions, [hotpot.path], [
     savedMemory("previous", priorSearch), savedMemory("candidate", search), sqlite,
   ]);
 
@@ -123,7 +129,7 @@ async function benchmark(Index: typeof SearchIndex, priorSearch: typeof search,
     const long = await ensureDataset(LONGMEMEVAL_S, LONGMEMEVAL_S.defaultPath, pin);
     const questions = loadLongMemEval(long.path);
     await run("longmemeval", values.full ? "LongMemEval-S" : "LongMemEval-S smoke",
-      values.full ? questions : longMemEvalSmoke(questions), [long.path]);
+      values.full ? 500 : 50, values.full ? questions : longMemEvalSmoke(questions), [long.path]);
   }
 
   const archive = readFileSync("website/public/comparison-runs.json", "utf8");
@@ -133,6 +139,10 @@ async function benchmark(Index: typeof SearchIndex, priorSearch: typeof search,
   const articles = await replayPassages(hotpot.path, priorSearch, search, tokenizer);
   const turns = replayTurns(locomo.path, Previous, tokenizer);
   const { cited } = articles;
+  if (cited.length !== articles.results.length || cited.some((row, i) =>
+    row.id !== articles.results[i].id || typeof row.previous !== "boolean" || typeof row.candidate !== "boolean")) {
+    throw new Error("Incomplete cited HotpotQA results");
+  }
   const packetPanel: Panel = {
     title: "HotpotQA · Cited JSON · 200 tokens", n: cited.length,
     delta: cited.filter(r => r.candidate && !r.previous).length + " gained · " +
@@ -141,7 +151,7 @@ async function benchmark(Index: typeof SearchIndex, priorSearch: typeof search,
       { label: tag, hits: cited.filter(r => r.previous).length }],
   };
   const matched = [packetPanel, ...matchedPanels(tag, "hotpot", articles.results, published),
-    ...matchedPanels(tag, "locomo", turns.results, published)];
+    ...matchedPanels(tag, "locomo", turns.results, published, Boolean(Previous))];
   writeFileSync(join(output, "passages.json"), JSON.stringify({
     tag, baseline, candidate, dirty, tokenizerRevision, hotpot: articles, locomo: turns,
   }, null, 2));
@@ -159,6 +169,7 @@ async function benchmark(Index: typeof SearchIndex, priorSearch: typeof search,
   writeFileSync(join(output, "summary.md"), report);
   writeFileSync(join(output, "comparison-runs.json"), archive);
   console.log(report);
+  if (values.base !== undefined) assertNoRegression(tag, [...panels, ...matched]);
   if (values.base !== undefined && losses.length) {
     throw new Error("Questions with lost gold sources: " + losses.length + ". See lostSources in paired.json.");
   }
@@ -170,8 +181,10 @@ try {
   execFileSync("tar", ["-xf", "-", "-C", source], { input: archive });
   const release = await import(pathToFileURL(join(source, "src/state/search-index.ts")).href);
   const priorSearch = await import(pathToFileURL(join(source, "src/functions/search.ts")).href);
-  const priorEvidence = await import(pathToFileURL(join(source, "src/functions/evidence.ts")).href);
-  await benchmark(release.SearchIndex, priorSearch, priorEvidence.EvidenceIndex);
+  const legacyBase = values.base !== undefined && baseline === "6418e63011b651bda866855afaa7c92e5f9fb439";
+  const previous = legacyBase ? undefined : (await import(pathToFileURL(join(source, "src/functions/evidence.ts")).href)).EvidenceIndex;
+  if (!legacyBase && typeof previous !== "function") throw new Error("Missing baseline EvidenceIndex");
+  await benchmark(release.SearchIndex, priorSearch, previous);
 } finally {
   rmSync(source, { recursive: true, force: true });
 }

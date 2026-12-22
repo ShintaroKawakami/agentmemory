@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import * as search from "../src/functions/search.js";
 import { citedCoverage, passages, savedMemory } from "../scripts/benchmark-hotpot.js";
-import { archivedPanels, matchedPanels, measuredPanel, previousTag, render } from "../scripts/benchmark-charts.js";
+import { assertNoRegression, archivedPanels, matchedPanels, measuredPanel, previousTag, render } from "../scripts/benchmark-charts.js";
 
 const archive = () => JSON.parse(readFileSync("website/public/comparison-runs.json", "utf8"));
 const paired = { scored: 50, baseline: 45, candidate: 43, gains: 2, regressions: 4 };
@@ -76,6 +76,31 @@ describe("CI benchmark comparison", () => {
     expect(() => matchedPanels("v1.2.3", "hotpot", cases, changed)).toThrow("Incompatible");
     data.datasets.hotpot.scoresSha256 = "0".repeat(64);
     expect(() => matchedPanels("v1.2.3", "hotpot", cases, data)).toThrow("Incompatible");
+  });
+
+  it("fails when a common metric loses hits even if another metric improves", () => {
+    const regression = measuredPanel("LoCoMo", "PR base", paired, { ...paired, candidate: 40 });
+    const improvement = measuredPanel("HotpotQA", "PR base", { ...paired, candidate: 47 }, paired);
+    expect(() => assertNoRegression("PR base", [improvement, regression])).toThrow("LoCoMo: 45/50 → 43/50");
+    expect(() => assertNoRegression("PR base", [improvement])).not.toThrow();
+  });
+
+  it("requires all 1531 candidate turn scores and restores paired scoring when the base supports turns", () => {
+    const data = archive();
+    const candidate = { five: true, compact: false, short: true, long: true };
+    const cases = Array.from({ length: 1531 }, (_, i) => ({ id: String(i), candidate }));
+    const panels = matchedPanels("PR base", "locomo", cases, data, false);
+    expect(panels).toHaveLength(4);
+    expect(panels[0]).toMatchObject({ n: 1531, delta: "旧版との差は測定不能（比較元に機能が無い）" });
+    expect(panels[0].scores).toContainEqual({ label: "Candidate", hits: 1531 });
+    expect(panels.flatMap(panel => panel.scores).some(score => score.label === "PR base")).toBe(false);
+    expect(() => matchedPanels("PR base", "locomo", cases.slice(1), data, false)).toThrow("Incompatible");
+    expect(() => matchedPanels("PR base", "locomo", cases.map(row => ({
+      ...row, candidate: { ...candidate, compact: undefined! },
+    })), data, false)).toThrow("Incomplete LoCoMo measurement at compact");
+    expect(() => matchedPanels("PR base", "locomo", cases, data)).toThrow("Incomplete");
+    const paired = matchedPanels("PR base", "locomo", cases.map(row => ({ ...row, previous: candidate })), data);
+    expect(paired[0].scores).toContainEqual({ label: "PR base", hits: 1531 });
   });
 
   it("reports every original cutoff and includes losses", () => {
