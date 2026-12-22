@@ -177,7 +177,7 @@ Hook scripts in `src/hooks/` are standalone Node.js scripts (no iii-sdk import).
 
 ## Testing
 
-- Before every commit run, in order: `npm run build`, `npm run skills:gen`, `npm run docs:sync`, `npm run skills:check`, `npm test` (7,000+ tests). Commit anything the generators changed. CI runs the same build, skills check, docs check and tests.
+- Before every commit run, in order: `npm run build`, `npm run skills:gen`, `npm run docs:sync`, `npm run skills:check`, `npm test` (7,100+ tests). Commit anything the generators changed. CI runs the same build, skills check, docs check and tests.
 - Before any npm publish: `npm run release:gate` must pass. It installs the packed tarballs into a clean home and runs capture, recovery, restart, export/import, MCP and status checks against the installed CLI (see CONTRIBUTING.md, Release process)
 - Mock pattern: `vi.mock("iii-sdk")` with mock `sdk.trigger`, `kv.get/set/list`
 - Test files go in `test/` with `.test.ts` extension
@@ -191,7 +191,7 @@ Hook scripts in `src/hooks/` are standalone Node.js scripts (no iii-sdk import).
 - 6 MCP resources, 3 MCP prompts
 - 12 hooks, 18 skills
 - 328 iii functions
-- 7,000+ tests
+- 7,100+ tests
 
 ## 詳細ルール（CARD）
 Codex 等は paths 条件が効かないため、常時ルールは「いつ／何を／できた状態」の CARD だけを載せる。手順の全文は各 CARD 末尾のパスを Read する。編集元は PJ の `AGENTS.md` + AGENT-HUB manifest v2 が選ぶ canonical rules。条件付き（frontmatter `paths:`）ルールは索引のみ。手動編集ではなく再生成で同期する。
