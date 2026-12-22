@@ -37,7 +37,9 @@ describe("PersonaMem dataset and QA runner", () => {
     expect(items[1].choices).toBe("(a) Heron, (b) Loon, (c) Tern, (d) Osprey");
     expect(items[0].haystack.map((s) => s.id)).toEqual(["fixture-bike:000000-4", "fixture-bike:000004-5"]);
     expect(items[0].haystack.map((s) => s.content).join("\n")).not.toContain("Juniper");
+    expect(items[0].haystack[1].turns).toEqual([{ role: "user", content: "My bike is named Aspen." }]);
     expect(items[1].haystack[0]).toEqual({
+      turns: [{ role: "user", content: "My kayak is named Osprey." }, { role: "assistant", content: "A fitting name." }],
       id: "fixture-kayak:000000-2", content: "[user] My kayak is named Osprey.\n\n[assistant] A fitting name.",
     });
   });
@@ -79,6 +81,32 @@ describe("PersonaMem dataset and QA runner", () => {
       expect(report("summary")).toMatchObject({ accuracy: 0.5, comparable: false, correct: 1, failed: 0, planned: 2 });
       expect(report("summary").comparableBlockers).not.toContain("judge model differs from the standard judge");
       expect(readFileSync(join(outDir, "receipts.ndjson"), "utf8").trim().split("\n").map((line) => JSON.parse(line))).toEqual(receipts);
+    } finally {
+      await local.close();
+      rmSync(outDir, { recursive: true, force: true });
+    }
+  });
+
+  it("flags a reader on a gateway even when the unused main client points at the same gateway", async () => {
+    const { items, dataset } = await preparePersonaMem("fixture", true);
+    const adapter: Adapter<Session[]> = {
+      name: "test",
+      async init(sessions) { return sessions; },
+      async query(_question, sessions) { return [{ sessionId: sessions[0].id, score: 1 }]; },
+    };
+    const local = await startMockServer(fixtureReply);
+    const outDir = mkdtempSync(join(tmpdir(), "personamem-test-"));
+    const command = { invocation: "npm run eval:personamem", npmScript: "eval:personamem", runArgs: [] };
+    try {
+      const gateway = createChatClient({ baseUrl: local.baseUrl, apiKey: "k" });
+      await runQa({
+        benchmark: personamem, items, dataset, k: 1, outDir, adapter, adapterKey: "test", command,
+        readerModel: personamem.defaultReaderModel, client: gateway, readerClient: gateway,
+        selection: { full: true }, mock: false, concurrency: 1,
+      });
+      const blockers = JSON.parse(readFileSync(join(outDir, "summary.json"), "utf8")).comparableBlockers;
+      expect(blockers).toContain("reader uses a non-standard model endpoint");
+      expect(blockers).not.toContain("uses a non-standard model endpoint");
     } finally {
       await local.close();
       rmSync(outDir, { recursive: true, force: true });

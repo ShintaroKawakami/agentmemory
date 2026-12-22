@@ -1,14 +1,16 @@
 import { relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { WorkspaceAdapter } from "../adapters/workspace.js";
 import { adapters } from "../cli.js";
 import { repositoryRoot } from "../fingerprint.js";
 import { loadLongMemEval } from "../load.js";
 import { beam } from "./beam.js";
 import { BEAM_CHUNK_CHARS, BEAM_TIERS, loadBeam, type BeamTier } from "./beam-data.js";
 import { prepareBeamEngine } from "./beam-engine.js";
-import { locomo, longMemEval } from "./benchmarks.js";
+import { locomo, longMemEval, type HistoryFormat } from "./benchmarks.js";
 import { ensureDataset, LOCOMO10, LONGMEMEVAL_S } from "./datasets.js";
-import { chatClientFromEnv, createChatClient, redact } from "./llm.js";
+import { chatClientFromEnv, readerClientFromEnv, createChatClient, publicEndpoint, redact } from "./llm.js";
+import { ANTHROPIC_API, createAnthropicBatchClient } from "./anthropic-batch.js";
 import { loadLocomo } from "./locomo.js";
 import { startMockServer, type MockServer } from "./mock-server.js";
 import { QA_DEFAULT_K, runQa, type QaItem, type QaReceipt } from "./pipeline.js";
@@ -35,9 +37,12 @@ export async function runQaCommand(name: QaBenchmarkName, argv: string[] = proce
     limit: { type: "string" }, stratify: { type: "string" }, out: { type: "string" },
     "reader-model": { type: "string" }, "judge-model": { type: "string" }, cot: { type: "boolean", default: false },
     "include-adversarial": { type: "boolean", default: false }, concurrency: { type: "string", default: "4" },
+    categories: { type: "string" },
+    "locomo-reader": { type: "string" },
     offline: { type: "boolean", default: false }, "allow-unpinned": { type: "boolean", default: false },
     mock: { type: "boolean", default: false },
     tier: { type: "string" }, smoke: { type: "boolean", default: false },
+    "history-format": { type: "string" }, "note-model": { type: "string" }, batch: { type: "boolean", default: false }, con: { type: "boolean", default: false }, types: { type: "string" },
   } });
   const integer = (key: "k" | "limit" | "stratify" | "concurrency"): number | undefined => {
     const raw = values[key];
@@ -49,7 +54,28 @@ export async function runQaCommand(name: QaBenchmarkName, argv: string[] = proce
   const adapter = adapters[values.adapter];
   if (!adapter) throw new Error("Unknown adapter: " + values.adapter + " (choose " + Object.keys(adapters).join(", ") + ")");
   if (name !== "locomo" && values["include-adversarial"]) throw new Error("--include-adversarial applies to LoCoMo only");
-  if (name !== "longmemeval-s" && values.cot) throw new Error("--cot applies to LongMemEval only");
+  let categories: number[] | undefined;
+  if (values.categories !== undefined) {
+    if (name !== "locomo") throw new Error("--categories applies to LoCoMo only");
+    const ids = values.categories.split(",").map((id) => id.trim());
+    if (ids.some((id) => !/^[1-5]$/.test(id))) throw new Error("--categories must be a comma-separated list of LoCoMo category IDs (1-5)");
+    categories = [...new Set(ids.map(Number))];
+    if (categories.includes(5) && !values["include-adversarial"]) throw new Error("LoCoMo category 5 requires --include-adversarial");
+  }
+  const locomoReader = values["locomo-reader"];
+  if (locomoReader !== undefined) {
+    if (name !== "locomo") throw new Error("--locomo-reader applies to LoCoMo only");
+    if (locomoReader !== "v1" && locomoReader !== "v2") throw new Error("--locomo-reader must be v1 or v2");
+  }
+  if (name !== "longmemeval-s" && (values.cot || values.con || values["history-format"] !== undefined)) {
+    throw new Error("--cot, --con and --history-format apply to LongMemEval only");
+  }
+  if (values["note-model"] !== undefined && !values.con) throw new Error("--note-model needs --con");
+  if (values["note-model"] !== undefined && !values["note-model"].trim()) throw new Error("--note-model needs a model name");
+  if (values.batch && (values.mock || publicEndpoint(process.env.READER_BASE_URL ?? "https://invalid") !== ANTHROPIC_API)) {
+    throw new Error("--batch needs READER_BASE_URL=" + ANTHROPIC_API + " and READER_API_KEY, and no --mock");
+  }
+  const historyFormat = (values["history-format"] ?? "nl") as HistoryFormat;
   if (name !== "beam" && (values.tier || values.smoke)) throw new Error("--tier and --smoke apply to BEAM only");
   const tier = (values.tier ?? "100K").toUpperCase() as BeamTier;
   if (name === "beam" && !Object.hasOwn(BEAM_TIERS, tier)) throw new Error("Choose a BEAM tier: 100K, 500K, 1M, 10M");
@@ -57,10 +83,18 @@ export async function runQaCommand(name: QaBenchmarkName, argv: string[] = proce
   if (values.smoke && (tier !== "100K" || values.data || values.adapter === "vector")) {
     throw new Error("BEAM --smoke requires the built-in 100K-format fixture and a keyless adapter");
   }
-  const benchmark = name === "beam" ? beam : name === "locomo" ? locomo() : longMemEval({ cot: values.cot });
+  const benchmark = name === "beam" ? beam : name === "locomo" ? locomo(locomoReader) : longMemEval({ cot: values.cot, historyFormat, con: values.con });
+  if (values.batch) {
+    if (name !== "longmemeval-s" && name !== "locomo") throw new Error("--batch applies to LongMemEval and LoCoMo only");
+    const models = [values["reader-model"] ?? benchmark.defaultReaderModel, ...(values["note-model"] ? [values["note-model"]] : [])];
+    const other = models.find((m) => !/^claude-/i.test(m));
+    if (other) throw new Error("--batch sends Claude models only; pass --reader-model claude-... instead of " + other);
+  }
   const useMock = values.mock || values.smoke;
   let mock: MockServer | null = null;
   const client = useMock ? createChatClient({ apiKey: "mock", baseUrl: (mock = await startMockServer()).baseUrl }) : chatClientFromEnv();
+  const readerClient = useMock ? null : values.batch ? (readerClientFromEnv(), createAnthropicBatchClient({ apiKey: process.env.READER_API_KEY! }))
+    : readerClientFromEnv();
   try {
     const loaded = name === "beam" ? await loadBeam(tier, { data: values.data, download: !values.offline, smoke: values.smoke }) : await (async () => {
       const spec = name === "locomo" ? LOCOMO10 : LONGMEMEVAL_S;
@@ -75,22 +109,35 @@ export async function runQaCommand(name: QaBenchmarkName, argv: string[] = proce
       return { dataset, items, loadHaystack: undefined };
     })();
     let items = loaded.items;
+    const types = values.types?.split(",").map((t) => t.trim()).filter(Boolean);
+    if (values.types !== undefined) {
+      const known = new Set(items.map((q) => q.type));
+      if (!types?.length || types.some((t) => !known.has(t))) {
+        throw new Error("--types takes a comma-separated list of question types from: " + [...known].sort().join(", "));
+      }
+      items = items.filter((q) => types.includes(q.type));
+    }
     const stratify = integer("stratify");
     const limit = integer("limit");
+    if (categories) items = items.filter((item) => item.category !== undefined && categories.includes(item.category));
     if (stratify) items = perType(items, stratify);
     if (limit) items = items.slice(0, limit);
+    const allDefaultCategories = !categories || [1, 2, 3, 4].every((id) => categories.includes(id));
     const label = name === "beam" ? "beam-" + (values.smoke ? "smoke" : tier.toLowerCase()) : name + "-qa";
     const out = values.out ?? "eval/reports/" + label + "-" + new Date().toISOString().replace(/[:.]/g, "-");
-    if (name === "beam" && values.adapter === "agentmemory") prepareBeamEngine(values.offline);
+    if (name === "beam" && (values.adapter === "agentmemory" || adapter instanceof WorkspaceAdapter)) prepareBeamEngine(values.offline);
     if (name === "beam") console.log("BEAM receipts: " + resolve(out));
     return await runQa({
       benchmark, items, adapter, adapterKey: values.adapter, k: integer("k")!, outDir: resolve(out),
       loadHaystack: loaded.loadHaystack, dataset: loaded.dataset, readerModel: values["reader-model"] ?? benchmark.defaultReaderModel,
-      judgeModel: values["judge-model"] ?? benchmark.defaultJudgeModel, client, command: commandText(argv),
-      selection: { limit, stratify, full: !limit && !stratify && !values["include-adversarial"] && !values.smoke },
+      ...(values["note-model"] ? { noteModel: values["note-model"] } : {}),
+      judgeModel: values["judge-model"] ?? benchmark.defaultJudgeModel, client,
+      ...(readerClient ? { readerClient } : {}), command: commandText(argv),
+      selection: { limit, stratify, categories, ...(types ? { types } : {}),
+        full: !limit && !stratify && !types && allDefaultCategories && !values["include-adversarial"] && !values.smoke },
       mock: useMock, concurrency: integer("concurrency")!,
       config: name === "beam" ? { tier, chunkChars: BEAM_CHUNK_CHARS } :
-        name === "locomo" ? { includeAdversarial: values["include-adversarial"] } : { cot: values.cot },
+        name === "locomo" ? { includeAdversarial: values["include-adversarial"] } : { cot: values.cot, historyFormat, con: values.con },
     });
   } finally {
     await mock?.close();

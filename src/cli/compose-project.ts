@@ -60,7 +60,7 @@ const AGENTMEMORY_WORKER_ENV_ALLOWLIST = new Set([
   "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL", "GEMINI_API_KEY", "GEMINI_MODEL",
   "GOOGLE_API_KEY", "VOYAGE_API_KEY", "VOYAGE_MODEL", "COHERE_API_KEY",
   "COHERE_MODEL", "OPENROUTER_API_KEY", "OPENROUTER_MODEL", "OPENROUTER_RETRY_INCOMPLETE",
-  "OPENROUTER_REASONING_EFFORT", "MINIMAX_API_KEY",
+  "OPENROUTER_REASONING_EFFORT", "OPENROUTER_INCLUDE_REASONING", "MINIMAX_API_KEY",
   "MINIMAX_MODEL", "OLLAMA_HOST", "LLM_PROVIDER", "BM25_WEIGHT", "VECTOR_WEIGHT",
   "MAX_TOKENS", "TOKEN_BUDGET", "MAX_OBS_PER_SESSION", "CONSOLIDATION_ENABLED",
   "GRAPH_EXTRACTION_ENABLED", "AGENTMEMORY_AUTO_COMPRESS", "AGENTMEMORY_INJECT_CONTEXT",
@@ -82,7 +82,7 @@ const AGENTMEMORY_WORKER_ENV_ALLOWLIST = new Set([
   "AGENTMEMORY_CAPTURE_SPOOL_MAX_BYTES", "AGENTMEMORY_CAPTURE_SPOOL_MAX_AGE_HOURS",
   "AGENTMEMORY_IMPORT_ROOT", "AGENTMEMORY_EXPORT_ROOT", "AGENTMEMORY_GRAPH_WEIGHT", "AGENTMEMORY_GRAPH_BUDGET_MS",
   "SUMMARIZE_CHUNK_SIZE", "SUMMARIZE_CHUNK_CONCURRENCY", "AGENTMEMORY_SUMMARY_TIMEOUT_MS", "AGENTMEMORY_COMPRESS_TIMEOUT_MS",
-  "CONSOLIDATION_DECAY_DAYS",
+  "CONSOLIDATION_DECAY_DAYS", "AGENTMEMORY_EXTRACT_CACHE",
   "CONSOLIDATION_INTERVAL_MS", "AGENTMEMORY_CONSOLIDATION_COOLDOWN_MS",
   "AGENTMEMORY_FOLLOWUP_WINDOW_SECONDS", "GRAPH_EXTRACTION_BATCH_SIZE", "AGENTMEMORY_LLM_NOTHINK",
   "AGENTMEMORY_REFLECT", "AGENTMEMORY_REFLECT_BUDGET_MS", "AGENTMEMORY_IMAGE_EMBEDDINGS", "AGENTMEMORY_IMAGE_STORE_MAX_BYTES",
@@ -91,7 +91,7 @@ const AGENTMEMORY_WORKER_ENV_ALLOWLIST = new Set([
   "AGENTMEMORY_VECTOR_BACKFILL", "AGENTMEMORY_SLOTS", "AGENTMEMORY_PROVIDER", "AGENTMEMORY_VERBOSE",
   "OBSIDIAN_AUTO_EXPORT", "AUTO_FORGET_ENABLED", "AUTO_FORGET_INTERVAL_MS", "LESSON_DECAY_ENABLED",
   "INSIGHT_DECAY_ENABLED", "REBUILD_EMBED_BATCH_SIZE", "RERANK_ENABLED",
-  "AGENTMEMORY_LOCAL_DISPATCH",
+  "AGENTMEMORY_LOCAL_DISPATCH", "AGENTMEMORY_EVIDENCE_TOKENIZER_DIR",
 ]);
 
 const COMPOSE_RESERVED_ENV = new Set([
@@ -149,12 +149,12 @@ function windowsWorkerScript(script: string): string {
   return script;
 }
 
-function windowsNodeRun(nodeBin: string): string {
+function windowsNodeRun(nodeBin: string, heapFlag?: string): string {
   const base = win32.basename(nodeBin);
   if (!WINDOWS_EXE_SAFE.test(base)) {
     throw new Error(`The Node executable name must not contain spaces or cmd metacharacters on Windows; got ${JSON.stringify(nodeBin)}.`);
   }
-  return `${base} dist/index.mjs`;
+  return [base, heapFlag, "dist/index.mjs"].filter(Boolean).join(" ");
 }
 
 function windowsWorkerPath(nodeBin: string, inherited: string | undefined): string {
@@ -409,6 +409,14 @@ export function renderWorkerCompose(options: ComposeProjectOptions): string {
     "        allowed_methods: [GET, POST, PUT, DELETE, OPTIONS]",
   );
 
+  const heapMiB = (options.workerEnvironment ?? process.env).AGENTMEMORY_WORKER_HEAP_MIB;
+  if (heapMiB !== undefined && (!/^[1-9]\d*$/.test(heapMiB) || !Number.isSafeInteger(Number(heapMiB)))) {
+    throw new Error("AGENTMEMORY_WORKER_HEAP_MIB must be a positive integer.");
+  }
+  const heapFlag = heapMiB ? "--max-old-space-size=" + heapMiB : undefined;
+  const workerCommand = windows
+    ? windowsNodeRun(options.nodeBin, heapFlag)
+    : shellCommand(options.nodeBin, [...(heapFlag ? [heapFlag] : []), "dist/index.mjs"]);
   lines.push(
     "  agentmemory:",
     `    worker: ${yamlString(`path://${options.projectRoot}`)}`,
@@ -417,7 +425,7 @@ export function renderWorkerCompose(options: ComposeProjectOptions): string {
     "    config_name: agentmemory",
     ...restartPolicyLines("    ", restartEnabled),
     "    scripts:",
-    `      run: ${yamlString(windows ? windowsNodeRun(options.nodeBin) : shellCommand(options.nodeBin, ["dist/index.mjs"]))}`,
+    `      run: ${yamlString(workerCommand)}`,
   );
   if (filteredEnvFile) lines.push(`    env_file: [${yamlString(filteredEnvFile)}]`);
   const explicitWorkerEnvironment = Object.entries(options.workerEnvironmentOverrides ?? options.workerEnvironment ?? {})

@@ -67,6 +67,8 @@ eval/data/beam/
 # PersonaMem downloads are verified against per-split pins
 eval/data/personamem/
 eval/data/dolphinbench/
+eval/data/enterpriseragbench/
+eval/data/atmbench/
 
 benchmark/results/capture-costs-*
 
@@ -134,3 +136,6 @@ integrations/pi/skills/
 .kimi-code/hooks/.delegation-reminder-cache/
 .cursor/hooks/.delegation-reminder-cache/
 .claude/parallel-run-state/
+
+# Packed npm files from a release
+/agentmemory-*.tgz
