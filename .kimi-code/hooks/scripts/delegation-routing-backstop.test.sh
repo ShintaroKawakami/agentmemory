@@ -70,6 +70,11 @@ out3="$(printf '%s' "$(payload "sess-b")" | CLAUDE_PROJECT_DIR="$TMP_PROJECT" ba
 out4="$(printf '%s' "$(payload "sess-c")" | CLAUDE_PROJECT_DIR="$TMP_PROJECT" DELEGATION_BACKSTOP_STDERR_ONLY=1 bash "$HOOK" 2>"$TMP_PROJECT/stderr.txt")"
 [ -z "$out4" ] || fail "STDERR_ONLY時にstdoutへ出力された: $out4"
 grep -q "三役体制" "$TMP_PROJECT/stderr.txt" || fail "STDERR_ONLY時にstderrへメッセージが出ない"
+# [2026-11-10][fix] 新しい境界の文（本体が直接やる／委譲する）にそろっている事。「原則禁止」は残さない。
+grep -q "本体が直接やる" "$TMP_PROJECT/stderr.txt" || fail "新しい境界の文（本体が直接やる）が出ない"
+grep -q "1ファイル・数行" "$TMP_PROJECT/stderr.txt" || fail "「1ファイル・数行」が出ない"
+grep -q "事後通知" "$TMP_PROJECT/stderr.txt" || fail "事後通知の趣旨が残っていない"
+grep -q "原則禁止" "$TMP_PROJECT/stderr.txt" && fail "「原則禁止」が残っている" || true
 
 # 5) session_id が取れない場合は無音・exit 0
 set +e

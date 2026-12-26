@@ -199,29 +199,98 @@ PY
   emit_json "approve" "$reason"
 }
 
+# [2026-11-06][fix] Issue #1009 p5
+# 背景:
+# - ユーザー依頼意図: Stop 品質ゲートが CLAUDE_PROJECT_DIR（primary）の dirty を見て、
+#   今のセッション linked worktree と無関係なファイルで block する事故を止めたい。
+#   /compact 後の transcript 不在でも、セッション root 以外の差分を「危険な変更」と誤認したくない。
+# - 守るべき業務ルール: git の canonical path（rev-parse --show-toplevel / --git-common-dir）で
+#   同一リポジトリの登録 worktree だと分かったときだけ、cwd の toplevel をセッション root にする。
+#   別リポジトリの cwd や共通 dir が取れない場合は CLAUDE_PROJECT_DIR を維持する（fail-closed）。
+#   .claude/ 一括 skip や YAML の main-wide bypass はしない（本物の危険な編集を見逃すため不採用）。
+# - 他案不採用理由:
+#   1) SYNC_DERIVATIVE_SKIP を .claude/ 全体へ広げる案 → セッションが書いた scripts まで無視するため不採用。
+#   2) mtime フィルタだけに倒す案 → Linux では ctime を戻せないため、危険な置換を見逃す/逆に全件残す。
+# 対応: 同一 git-common-dir のときだけ worktree toplevel を採用する。
 resolve_project_dir() {
   local hook_root="$1"
-  local inferred_dir git_root
 
-  if [ -n "${CLAUDE_PROJECT_DIR:-}" ] && [ -d "${CLAUDE_PROJECT_DIR}" ]; then
-    printf '%s\n' "$CLAUDE_PROJECT_DIR"
-    return
-  fi
+  python3 - "$hook_root" "${CLAUDE_PROJECT_DIR:-}" <<'PY'
+import os
+import subprocess
+import sys
 
-  # hook_root is .claude/hooks/ → go up 2 levels to project root
-  inferred_dir="$(cd "$hook_root/../.." && pwd)"
-  if git -C "$inferred_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    printf '%s\n' "$inferred_dir"
-    return
-  fi
+hook_root = sys.argv[1]
+claude_dir = sys.argv[2] if len(sys.argv) > 2 else ""
 
-  git_root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
-  if [ -n "$git_root" ]; then
-    printf '%s\n' "$git_root"
-    return
-  fi
+def git_out(args, cwd=None):
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    try:
+        result = subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return ""
+    if result.returncode != 0:
+        return ""
+    return result.stdout.strip()
 
-  printf '%s\n' "$inferred_dir"
+def realpath_or_empty(path):
+    if not path:
+        return ""
+    try:
+        return os.path.realpath(path)
+    except OSError:
+        return path
+
+def git_common(root):
+    if not root or not os.path.isdir(root):
+        return ""
+    common = git_out(["rev-parse", "--git-common-dir"], cwd=root)
+    if not common:
+        return ""
+    if not os.path.isabs(common):
+        common = os.path.join(root, common)
+    return realpath_or_empty(common)
+
+inferred = ""
+try:
+    inferred = os.path.realpath(os.path.join(hook_root, "..", ".."))
+except OSError:
+    inferred = os.path.normpath(os.path.join(hook_root, "..", ".."))
+
+cwd_top = realpath_or_empty(git_out(["rev-parse", "--show-toplevel"]))
+claude = claude_dir if claude_dir and os.path.isdir(claude_dir) else ""
+claude = realpath_or_empty(claude) if claude else ""
+
+if claude and cwd_top and cwd_top != claude:
+    claude_common = git_common(claude)
+    cwd_common = git_common(cwd_top)
+    if claude_common and cwd_common and claude_common == cwd_common:
+        print(cwd_top)
+        raise SystemExit(0)
+    print(claude)
+    raise SystemExit(0)
+if claude:
+    print(claude)
+    raise SystemExit(0)
+if inferred and git_out(["rev-parse", "--is-inside-work-tree"], cwd=inferred) == "true":
+    print(inferred)
+    raise SystemExit(0)
+if cwd_top:
+    print(cwd_top)
+    raise SystemExit(0)
+print(inferred)
+PY
 }
 
 # [2026-09-03][fix]
@@ -312,6 +381,23 @@ except Exception:
 " <<<"$input" 2>/dev/null || true
 }
 
+# [2026-11-06][fix] issue #1009 p5
+# 背景:
+#   - ユーザー依頼意図: Stop hook が compact 要約や対象外 hook payload に残った品質チェック
+#     marker を誤 grep し、同一セッションで正規 tool event が続く完了を誤 approve しない。
+#     未知の tool complete 形式は Write 名の小さな whitelist で 0 件扱いに落とさない。
+#   - 守るべき業務ルール: ループ防止は「最後に prefix を含む user の後に、ネイティブ Read
+#     以外の tool complete が無い」場合に限る。チェックリスト Read は Cursor 再注入の正規手順。
+#     未知 MCP read は fail-closed のまま has_tool_event にする。compact/system と raw_tail は使わない。
+#     変更ファイルの入力層は明示キーだけ。transcript は既知 Read 以外の file_path を収集する。
+#   - 他案不採用理由:
+#     1) 末尾 4KB marker grep → compact 引用で false positive。
+#     2) hook JSON 全体の PATH_KEYS 再帰 → Read の tool_result を変更と誤認。
+#     3) Write/Edit だけの小さな whitelist → toolCalls/function 形式を 0 件 approve。
+#     4) prefix 後の任意 tool_use を作業継続とみなす案 → ネイティブ Read(チェックリスト)で
+#        loop_count=0 再注入が再 STOP する（PR4936 Mac 回帰）。
+# 対応: marker 判定から raw_tail を外し、入力走査を明示キーに限り、transcript は既知 Read
+#   以外と toolCalls 系キーも辿る。loop guard はネイティブ Read を無視する。
 transcript_contains_quality_prompt() {
   local transcript_path="$1"
 
@@ -339,16 +425,42 @@ def text_from_content(content):
         if isinstance(item, str):
             parts.append(item)
         elif isinstance(item, dict):
+            if str(item.get("type") or "") == "tool_result":
+                continue
             parts.append(str(item.get("text", "")))
     return "\n".join(parts)
 
-found_user = False
-last_user = ""
-raw_tail = ""
+def role_of(obj):
+    return str(obj.get("type") or obj.get("role") or "").lower()
+
+def is_compact_or_system(obj):
+    if role_of(obj) in ("system", "compact_boundary"):
+        return True
+    subtype = str(obj.get("subtype") or "").lower()
+    return "compact" in subtype
+
+def is_user(obj):
+    return role_of(obj) in ("user", "human") and not is_compact_or_system(obj)
+
+NATIVE_READ_ONLY = frozenset({"Read"})
+
+def has_tool_event(node):
+    if isinstance(node, dict):
+        name = node.get("name") or node.get("tool_name") or node.get("toolName")
+        if isinstance(name, str) and name:
+            if name in NATIVE_READ_ONLY:
+                return False
+            if "input" in node or "arguments" in node or "tool_input" in node:
+                return True
+        return any(has_tool_event(value) for value in node.values())
+    if isinstance(node, list):
+        return any(has_tool_event(item) for item in node)
+    return False
+
+entries = []
 try:
     with open(path, encoding="utf-8", errors="replace") as handle:
         for line in handle:
-            raw_tail = (raw_tail + line)[-4096:]
             stripped = line.strip()
             if not stripped:
                 continue
@@ -356,19 +468,23 @@ try:
                 obj = json.loads(stripped)
             except json.JSONDecodeError:
                 continue
-            if not isinstance(obj, dict):
-                continue
-            role = str(obj.get("type") or obj.get("role") or "")
-            text = text_from_content(obj.get("content", obj.get("text", "")))
-            if role in ("user", "human") and text:
-                found_user = True
-                last_user = text
+            if isinstance(obj, dict):
+                entries.append(obj)
 except OSError:
     sys.exit(1)
 
-if found_user:
-    sys.exit(0 if prefix in last_user else 1)
-sys.exit(0 if prefix in raw_tail else 1)
+last_prefix_index = None
+for index, obj in enumerate(entries):
+    if is_compact_or_system(obj):
+        continue
+    if is_user(obj) and prefix in text_from_content(obj.get("content", obj.get("text", ""))):
+        last_prefix_index = index
+
+if last_prefix_index is None:
+    sys.exit(1)
+if any(has_tool_event(obj) for obj in entries[last_prefix_index + 1 :]):
+    sys.exit(1)
+sys.exit(0)
 PY
 }
 
@@ -391,13 +507,15 @@ import json
 import sys
 
 PATH_KEYS = {'file_path', 'path', 'new_path', 'old_path', 'target_path'}
+CHANGE_ROOT_KEYS = PATH_KEYS | {'changed_files', 'files', 'edits'}
 
 def walk(node, out):
     if isinstance(node, dict):
         for key, value in node.items():
             if key.lower() in PATH_KEYS and isinstance(value, str) and value != '':
                 out.add(value)
-            walk(value, out)
+            elif key.lower() in CHANGE_ROOT_KEYS:
+                walk(value, out)
         return
     if isinstance(node, list):
         for item in node:
@@ -406,7 +524,12 @@ def walk(node, out):
 paths = set()
 try:
     payload = json.load(sys.stdin)
-    walk(payload, paths)
+    if isinstance(payload, dict):
+        for key, value in payload.items():
+            if key.lower() in PATH_KEYS and isinstance(value, str) and value != '':
+                paths.add(value)
+            elif key.lower() in CHANGE_ROOT_KEYS:
+                walk(value, paths)
 except Exception:
     pass
 
@@ -547,22 +670,31 @@ extract_changed_files_from_transcript() {
     return 0
   fi
 
-  # Layer 3: 書き込みツール（Write/Edit/NotebookEdit/MultiEdit）のfile_pathのみ収集。
-  # Read/Grep/Globなどの読み取り専用ツールのfile_pathを「変更」と誤認しない。
+  # Layer 3: 既知の読み取り専用ツール以外で file_path を持つ完了イベントを収集する。
+  # Write 名の小さな whitelist で未知の tool complete 形式を 0 件扱いに落とさない。
   python3 - "$transcript_path" <<'PY' 2>/dev/null || echo "[]"
 import json
 import sys
 from typing import Any, Set
 
-WRITE_TOOLS = frozenset({"Write", "Edit", "NotebookEdit", "MultiEdit", "WriteFile", "StrReplaceFile"})
+KNOWN_READ_TOOLS = frozenset({
+    "Read", "Grep", "Glob", "LS", "WebSearch", "WebFetch", "Task",
+    "TodoWrite", "Skill", "AskUserQuestion", "NotebookRead",
+    "Bash", "BashOutput", "KillShell", "ListMcpResources",
+    "FetchMcpResource", "SemanticSearch",
+})
 PATH_KEYS = frozenset({"file_path", "path", "new_path", "old_path", "target_path"})
+RECURSE_KEYS = (
+    "content", "messages", "message", "tool_use", "input",
+    "toolCalls", "tool_calls", "toolCall", "function", "arguments",
+)
 
 transcript_path = sys.argv[1]
 paths: Set[str] = set()
 
 
 def collect_paths(node: Any) -> None:
-    """Collect file paths from a node known to belong to a write tool."""
+    """Collect file paths from a node known to belong to a non-read tool."""
     if isinstance(node, dict):
         for key, value in node.items():
             if key.lower() in PATH_KEYS and isinstance(value, str) and value != "":
@@ -585,14 +717,16 @@ def find_tool_name(node: Any) -> str:
 
 
 def process_entry(entry: Any) -> None:
-    """Walk an entry and only collect paths from write tool invocations."""
+    """Walk an entry and collect paths from non-read tool invocations."""
     if not isinstance(entry, dict):
         return
     tool_name = find_tool_name(entry)
-    if tool_name in WRITE_TOOLS:
+    if tool_name in KNOWN_READ_TOOLS:
+        return
+    if tool_name:
         collect_paths(entry)
-    # Recurse into nested structures (content, messages, etc.)
-    for key in ("content", "messages", "tool_use", "input"):
+        return
+    for key in RECURSE_KEYS:
         child = entry.get(key)
         if isinstance(child, list):
             for item in child:
@@ -905,12 +1039,36 @@ print("%.0f" % max(float(birth), earliest))
 PY
 }
 
+# [2026-11-23][fix] 品質チェックが毎回同じ長い一覧で止める問題 (1A)
+# 背景:
+# - ユーザー依頼意図: 「このhookは毎回色々なセッションで表示される。負の遺産では？」との相談。
+#   実測 (2026-11-09〜23・1,796回) では止めた回の 58% が「前回から新しい書き込みが無い」のに
+#   セッション開始からの累積一覧 (中央値15件・最大666件) を出し直しており、続きの返答の 56% が
+#   「直すものなし」だった。本人の選択は 1A「前回のチェック以降に書き換えたファイルだけで止め、
+#   一覧もそれだけにする。~/AI-Work とフォルダは一覧から外す。チェックの種類は今と同じ」。
+# - 守るべき業務ルール: 後から書き換えたコードは毎回チェックする (止める理由は
+#   「判定の時点より後に候補が変わったか」だけ。「前に一度チェックしたから通す」はしない)。
+#   ループ防止は従来どおり stop_hook_active / transcript 判定だけが担う。#4936 の
+#   Cursor/Codex transcript 解析と、リポジトリ内の .md/html の扱いは変えない。
+# - 他案不採用理由:
+#   1) transcript 全体を読んで「前に品質チェックしたから今回は通す」案 → tech G-Brain
+#      cursor-stop-payload-needs-loop-count-not-event-name の「やらないこと」。後からの書き換えを見逃す。
+#   2) DOC_SKIP_PATTERNS に ~/AI-Work を足す案 → 相対パス用の正規表現で、business profile では
+#      この行ごと置き換わるため効かない。除外は絶対パスで判定する。
+#   3) 「作業フォルダの中だけ」に絞る案 → 別 worktree・別リポジトリでの書き込みを見逃すため不採用。
+#   4) 区切り時刻を stop_hook_active の時に毎回進める案 → 他の Stop hook が止めた続きの書き込みまで
+#      検査されなくなるため、自分が block した直後の続きのときだけ進める。
+# 対応: セッション (subagent は agent ごと) の状態ファイルに「判定した時刻」と「候補だったパス」を残し、
+#   max(セッション開始, 前回の判定時刻) より後に変わったファイルだけを候補に残す。セッション開始が
+#   分からない transcript でも前回の判定時刻があれば絞る。消えた/読めないパスは初めて出る時だけ残す
+#   (片付け済み worktree のパスが毎回一覧に残らないように)。状態ファイルが無い/書けない時は従来どおり。
 filter_files_changed_since() {
   local files_json="$1"
   local since_epoch="${2:-}"
   local project_dir="$3"
+  local state_file="${4:-}"
 
-  if [ -z "$since_epoch" ]; then
+  if [ -z "$since_epoch" ] && { [ -z "$state_file" ] || [ ! -f "$state_file" ]; }; then
     printf '%s\n' "$files_json"
     return 0
   fi
@@ -920,9 +1078,27 @@ import json
 import os
 import sys
 
-since = float(sys.argv[1])
+since = float(sys.argv[1]) if sys.argv[1] else None
 project_dir = sys.argv[2]
+state_file = sys.argv[4]
 GRACE_SECONDS = 2.0
+
+checked_at = None
+known = set()
+if state_file:
+    try:
+        with open(state_file, encoding='utf-8') as handle:
+            state = json.load(handle)
+        if isinstance(state, dict):
+            value = state.get('checked_at')
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                checked_at = float(value)
+            paths = state.get('known_paths')
+            if isinstance(paths, list):
+                known = {p for p in paths if isinstance(p, str)}
+    except Exception:
+        checked_at = None
+        known = set()
 
 try:
     files = json.loads(sys.argv[3])
@@ -946,14 +1122,220 @@ for path in files:
             except OSError:
                 continue
             stamps.extend((st.st_mtime, st.st_ctime))
-        if not stamps or max(stamps) >= since - GRACE_SECONDS:
-            kept.append(path)
+        if not stamps:
+            # stat 不能 (削除済み / 権限なし) は判断不能のため fail-open で残す。
+            # ただし前回の判定で既に候補だったものは一覧に出し直さない。
+            if checked_at is None or path not in known:
+                kept.append(path)
+            continue
+        newest = max(stamps)
+        if since is not None and newest < since - GRACE_SECONDS:
+            continue
+        if checked_at is not None and newest < checked_at:
+            continue
+        kept.append(path)
     except OSError:
-        # stat 不能 (削除済み / 権限なし) は判断不能のため fail-open で残す
         kept.append(path)
 
 print(json.dumps(kept, ensure_ascii=False))
-" "$since_epoch" "$project_dir" "$files_json" 2>/dev/null || printf '%s\n' "$files_json"
+" "$since_epoch" "$project_dir" "$files_json" "$state_file" 2>/dev/null || printf '%s\n' "$files_json"
+}
+
+# 状態ファイルの場所と、この hook の判定開始時刻を返す (区切り文字 \x1f)。
+# 鍵は hook 名 + agent_id + (agent transcript > transcript > session/conversation id)。
+# どれも無い入力 (S22-S24 等) は状態ファイルを持たず従来どおり動く。
+quality_state_init() {
+  local input="$1"
+  local hook_name="$2"
+
+  QC_STATE_INPUT="$input" python3 - "$hook_name" <<'PY' 2>/dev/null || printf '\037\n'
+import hashlib
+import json
+import os
+import sys
+import time
+
+hook_name = sys.argv[1]
+entry = "%.6f" % time.time()
+
+state_dir = os.environ.get("AGENT_HUB_QUALITY_STATE_DIR", "")
+if not state_dir:
+    cache = os.environ.get("XDG_CACHE_HOME", "")
+    home = os.environ.get("HOME", "")
+    if not cache and home:
+        cache = os.path.join(home, ".cache")
+    if cache:
+        state_dir = os.path.join(cache, "agent-hub", "quality-check-state")
+
+try:
+    data = json.loads(os.environ.get("QC_STATE_INPUT", ""))
+except Exception:
+    data = {}
+if not isinstance(data, dict):
+    data = {}
+
+
+def pick(*keys):
+    for key in keys:
+        value = data.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
+anchor = (
+    pick("agent_transcript_path", "agentTranscriptPath")
+    or pick("transcript_path", "transcriptPath")
+    or pick("session_id", "sessionId", "conversation_id", "conversationId")
+)
+state_file = ""
+if anchor and state_dir and os.path.isabs(state_dir):
+    material = "\0".join((hook_name, pick("agent_id", "agentId"), anchor))
+    digest = hashlib.sha256(material.encode("utf-8", "surrogateescape")).hexdigest()[:32]
+    state_file = os.path.join(state_dir, digest + ".json")
+
+print(entry + "\x1f" + state_file)
+PY
+}
+
+# 判定結果を状態ファイルへ残す。失敗しても hook は止めない (stdout には何も出さない)。
+#   decision=block|approve: 判定時刻を進め、候補パスを known_paths に足す。
+#   decision=followup     : 直前の判定が自分の block の時だけ時刻を進める
+#                           (他の Stop hook の続きで書いたファイルを検査から落とさない)。
+quality_state_record() {
+  local state_file="$1"
+  local checked_at="$2"
+  local decision="$3"
+  local candidates_json="${4:-[]}"
+
+  if [ -z "$state_file" ] || [ -z "$checked_at" ]; then
+    return 0
+  fi
+
+  python3 - "$state_file" "$checked_at" "$decision" "$candidates_json" >/dev/null 2>&1 <<'PY' || true
+import json
+import os
+import sys
+import tempfile
+import time
+
+path, checked_at, decision, candidates_raw = sys.argv[1:5]
+PRUNE_AFTER_SECONDS = 14 * 24 * 3600
+MAX_KNOWN_PATHS = 5000
+
+previous = {}
+try:
+    with open(path, encoding="utf-8") as handle:
+        loaded = json.load(handle)
+    if isinstance(loaded, dict):
+        previous = loaded
+except Exception:
+    previous = {}
+
+if decision == "followup":
+    if previous.get("last_decision") != "block":
+        raise SystemExit(0)
+
+known = [p for p in previous.get("known_paths", []) if isinstance(p, str)] if isinstance(previous.get("known_paths"), list) else []
+seen = set(known)
+try:
+    candidates = json.loads(candidates_raw)
+except Exception:
+    candidates = []
+for item in candidates if isinstance(candidates, list) else []:
+    if isinstance(item, str) and item not in seen:
+        known.append(item)
+        seen.add(item)
+
+payload = {
+    "version": 1,
+    "checked_at": float(checked_at),
+    "last_decision": decision,
+    "known_paths": known[-MAX_KNOWN_PATHS:],
+}
+
+state_dir = os.path.dirname(path)
+os.makedirs(state_dir, mode=0o700, exist_ok=True)
+fd, tmp_path = tempfile.mkstemp(dir=state_dir, prefix=".qc-", suffix=".tmp")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False)
+    os.replace(tmp_path, path)
+except Exception:
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+    raise
+
+now = time.time()
+try:
+    for name in os.listdir(state_dir):
+        full = os.path.join(state_dir, name)
+        try:
+            if now - os.lstat(full).st_mtime > PRUNE_AFTER_SECONDS:
+                os.unlink(full)
+        except OSError:
+            pass
+except OSError:
+    pass
+PY
+}
+
+# ~/AI-Work 配下 (リポジトリの外に置く説明ページ等) とフォルダを候補から外す。
+# 相対パス用の DOC_SKIP_PATTERNS ではなく、解決した絶対パスで判定する (business profile でも効く)。
+drop_out_of_scope_paths() {
+  local files_json="$1"
+  local project_dir="$2"
+
+  python3 - "$project_dir" "$files_json" <<'PY' 2>/dev/null || printf '%s\n' "$files_json"
+import json
+import os
+import sys
+
+project_dir = sys.argv[1]
+try:
+    files = json.loads(sys.argv[2])
+except Exception:
+    print(sys.argv[2])
+    raise SystemExit(0)
+if not isinstance(files, list):
+    print(sys.argv[2])
+    raise SystemExit(0)
+
+roots = set()
+home = os.environ.get("HOME", "")
+if home:
+    raw_root = os.path.normpath(os.path.join(home, "AI-Work"))
+    roots.add(raw_root)
+    try:
+        roots.add(os.path.realpath(raw_root))
+    except OSError:
+        pass
+
+
+def is_under(candidate, root):
+    return candidate == root or candidate.startswith(root.rstrip(os.sep) + os.sep)
+
+
+kept = []
+for path in files:
+    if not isinstance(path, str) or not path:
+        continue
+    expanded = os.path.expanduser(path)
+    abspath = os.path.normpath(expanded if os.path.isabs(expanded) else os.path.join(project_dir, expanded))
+    try:
+        resolved = os.path.realpath(abspath)
+    except OSError:
+        resolved = abspath
+    if any(is_under(abspath, root) or is_under(resolved, root) for root in roots):
+        continue
+    if os.path.isdir(abspath):
+        continue
+    kept.append(path)
+
+print(json.dumps(kept, ensure_ascii=False))
+PY
 }
 
 # [2026-05-26][fix]
@@ -1119,6 +1501,7 @@ run_quality_check_hook() {
   local no_file_change_reason="$3"
   local use_git_diff_fallback="${4:-true}"
   local input project_dir checklist_path stop_hook_active input_changed_files transcript_path transcript_changed_files transcript_readable transcript_bash_write bash_created_paths changed_files non_doc_files formatted_non_doc_files block_reason sql_files security_checklist_path is_codex_hook session_start_epoch
+  local qc_entry_epoch="" qc_state_file="" qc_candidates="[]"
 
   is_codex_hook="false"
   if is_codex_hook_root "$hook_root"; then
@@ -1171,6 +1554,8 @@ run_quality_check_hook() {
   fi
 
   input="$(cat)"
+  # [2026-11-23][fix] 1A: 判定開始時刻と状態ファイルを先に決める (詳細は filter_files_changed_since の上)。
+  IFS=$'\037' read -r qc_entry_epoch qc_state_file <<<"$(quality_state_init "$input" "$hook_name")" || true
   project_dir="$(resolve_project_dir "$hook_root")"
   checklist_path="$hook_root/lib/code-quality-check.md"
 
@@ -1185,6 +1570,7 @@ run_quality_check_hook() {
   stop_hook_active="$(extract_stop_hook_active "$input")"
   if [ "$stop_hook_active" = "true" ]; then
     log "stop_hook_active=true, approving to prevent infinite loop"
+    quality_state_record "$qc_state_file" "$qc_entry_epoch" "followup"
     emit_approval_json "$hook_root" "Already in quality check loop, approving to prevent infinite loop."
     return 0
   fi
@@ -1196,15 +1582,16 @@ run_quality_check_hook() {
 
   # [2026-09-03][fix]
   # Cursor が decision:block を followup_message に変換できず loop_count が 0 のまま再注入する
-  # 経路がある。直近の user メッセージが BLOCK_PREFIX なら「今の follow-up ターン」なので
-  # approve する。JSONL の最後の user だけを見る（同一会話の古い品質チェックのあと新しい作業が
-  # 入った完了までスキップしない）。JSONL で user が取れない形式だけ末尾 4KB を見る。
+  # 経路がある。直近の user メッセージが BLOCK_PREFIX で、その後にネイティブ Read 以外の
+  # tool 完了が無いときだけ「今の follow-up ターン」として approve する。compact/system や
+  # hook payload への誤 grep、および prefix 後の Write / 未知 complete はループ防止に使わない。
   transcript_path="$(extract_agent_transcript_path "$input")"
   if [ -z "$transcript_path" ]; then
     transcript_path="$(extract_transcript_path "$input")"
   fi
   if transcript_contains_quality_prompt "$transcript_path"; then
     log "quality check prompt already in transcript, approving to prevent infinite loop"
+    quality_state_record "$qc_state_file" "$qc_entry_epoch" "followup"
     emit_approval_json "$hook_root" "Quality check already requested in this session, approving to prevent infinite loop."
     return 0
   fi
@@ -1229,7 +1616,8 @@ run_quality_check_hook() {
 
   input_changed_files="$(extract_changed_files_from_input "$input")"
   if [ "$(json_file_list_is_empty "$input_changed_files")" = "false" ]; then
-    changed_files="$input_changed_files"
+    changed_files="$(drop_out_of_scope_paths "$input_changed_files" "$project_dir")"
+    qc_candidates="$changed_files"
     log "detected changed files from hook input"
   else
     # Layer 2: agent_transcript_path を優先使用
@@ -1270,14 +1658,17 @@ run_quality_check_hook() {
     # セッション開始より前に最終更新されたファイル (pre-existing dirty や
     # 他セッション由来の stale 検出) を外す。session_start_epoch が空
     # (transcript 不在) なら従来どおり絞らない。
-    if [ -n "$session_start_epoch" ]; then
-      changed_files="$(filter_files_changed_since "$changed_files" "$session_start_epoch" "$project_dir")"
-      log "applied session window filter (start=${session_start_epoch})"
-    fi
+    # [2026-11-23][fix] 1A: ~/AI-Work とフォルダを外したうえで、前回の判定時刻より後に
+    # 変わったものだけに絞る (セッション開始が分からなくても前回の判定時刻があれば絞る)。
+    changed_files="$(drop_out_of_scope_paths "$changed_files" "$project_dir")"
+    qc_candidates="$changed_files"
+    changed_files="$(filter_files_changed_since "$changed_files" "$session_start_epoch" "$project_dir" "$qc_state_file")"
+    log "applied change window filter (start=${session_start_epoch:-none})"
   fi
 
   if [ "$(json_file_list_is_empty "$changed_files")" = "true" ]; then
     log "no file changes detected, approving"
+    quality_state_record "$qc_state_file" "$qc_entry_epoch" "approve" "$qc_candidates"
     emit_approval_json "$hook_root" "$no_file_change_reason"
     return 0
   fi
@@ -1285,6 +1676,7 @@ run_quality_check_hook() {
   non_doc_files="$(filter_non_doc_files "$changed_files")"
   if [ "$(json_file_list_is_empty "$non_doc_files")" = "true" ]; then
     log "only document files changed, approving"
+    quality_state_record "$qc_state_file" "$qc_entry_epoch" "approve" "$qc_candidates"
     emit_approval_json "$hook_root" "Document file change - skipping code quality check."
     return 0
   fi
@@ -1307,6 +1699,7 @@ run_quality_check_hook() {
   block_reason="${block_reason}"$'\n\n'"変更されたコードファイル:"$'\n'"${formatted_non_doc_files}"
   # telemetry(harness-checkup): quality-gate deny を記録(fail-open)。
   agent_hub_telemetry_log hook_deny "$hook_name" deny 2>/dev/null || true
+  quality_state_record "$qc_state_file" "$qc_entry_epoch" "block" "$qc_candidates"
   emit_block_json "$hook_root" "$block_reason"
   return 0
 }

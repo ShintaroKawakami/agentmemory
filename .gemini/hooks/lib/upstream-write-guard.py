@@ -17,6 +17,7 @@ Background:
 from __future__ import annotations
 
 import argparse
+import ast
 import os
 import re
 import shlex
@@ -590,7 +591,32 @@ def mutates_write_target(command: str) -> bool:
 #   専用の credential.interactive / credential.guiprompt）以外は従来どおり止める。
 #   未知のキーは安全側に倒して止める。credential.helper は空設定であっても宛先や
 #   認証経路を変えうるため危険側として扱う。VALUE はログや例外に一切出力しない。
-HARMLESS_GIT_CONFIG_KEYS = frozenset({"credential.interactive", "credential.guiprompt"})
+# [2026-11-06][fix] Issue #1090 H1 残件: core.quotepath を無害鍵へ追加。
+# 背景:
+#   - 依頼意図: cloud agent / サブエージェント等のハーネスが
+#     `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.quotePath GIT_CONFIG_VALUE_0=false`
+#     を常駐注入する環境（Cursor Cloud VM で実測）では、hook がその env を継承した
+#     とき `git -C <feature worktree> push origin <feature>` が
+#     「cannot prove Git push target with Git target environment overrides」で
+#     feature branch でも全件 fail-close され、H1 の正当な worktree push が
+#     通らない（credential.interactive / credential.guiPrompt の #3239 と同型）。
+#   - 守るべき業務ルール: core.quotepath は git のパス表示の quoting（非 ASCII の
+#     "..." エスケープ）だけを制御し、push 宛先（remote.*.url / pushurl）・認証
+#     （credential.*）・hook（core.hookspath）・proxy・include・alias に影響しない。
+#     無害判定はキー名の完全一致のみで VALUE は見ない既方針を踏襲する。危険キー
+#     （remote.*.pushurl 等）は従来どおり fail-closed。
+#   - 他案不採用理由:
+#     1) block-main-commit.sh 側で呼び出し前に GIT_CONFIG_* を unset する案 →
+#        本当に危険なキー（remote.origin.pushurl 等）の環境注入まで見逃すため不採用。
+#     2) 緩和の適用範囲を単純形以外へ広げる案 → security-reviewer 2026-10-01 の
+#        「緩和は厳格な単純形だけ」審査判断を覆すため不採用。
+#     3) DANGEROUS 側のパターンを見て危険だけ止める案 → 許可リスト方式（未知は
+#        全部止める）が本検査の契約のため不採用。
+HARMLESS_GIT_CONFIG_KEYS = frozenset({
+    "credential.interactive",
+    "credential.guiprompt",
+    "core.quotepath",
+})
 
 # 許可リスト方式。未知は全部止める。以下は文書化のための参考一覧
 # （判定には使わない。実際の判定は HARMLESS_GIT_CONFIG_KEYS 完全一致のみ）。
@@ -1228,8 +1254,13 @@ def join_line_continuations(command: str) -> str:
     )
 
 
-def _shell_command_segments(command: str) -> tuple[list[tuple[str, list[str]]], list[str]]:
-    """Tokenize shell separators without joining a no-space pipeline to git/gh."""
+def _shell_command_segments(
+    command: str, *, literal_first_word: bool = False, literal_data: bool = False,
+) -> tuple[list[tuple[str, list[str]]], list[str]]:
+    """Tokenize shell separators without joining a no-space pipeline to git/gh.
+
+    For literal bindings, preserve proof that the first word was unquoted.
+    """
     # [2026-10-04][fix] 配布レビュー: true|git push の git を見落として
     # 読取専用と早期許可していた。標準 shlex を証明と宛先検査で共用する。
     # 空白を要求する案・正規表現の追記だけの案は、別表記で再発するため採らない。
@@ -1245,13 +1276,21 @@ def _shell_command_segments(command: str) -> tuple[list[tuple[str, list[str]]], 
     # 開始と認識せず空白で割り、読取専用gitまで誤ブロックしていた。引用部分を
     # 一時的に空白なしの記号へ置換して分割し、戻す。解釈のずれは下のPOSIX照合で
     # 従来どおりfail-closedになる。
+    quotes = r"""'[^']*'|"(?:\\.|[^"\\])*["]"""
+    if literal_data:
+        # A double-quoted GraphQL variable can expand into another operation.
+        outside = re.sub(quotes, "", command)
+        if re.search(r"[\x00$\x60\\!#*?\[\]{}~<>()]", outside) or any(
+            raw.startswith('"') and re.search(r"[$\x60\\!]", raw) for raw in re.findall(quotes, command)
+        ):
+            raise ValueError("nonliteral shell arguments")
     quoted: list[str] = []
 
     def mask(match: re.Match[str]) -> str:
         quoted.append(match.group(0))
         return f"\x00{len(quoted) - 1}\x00"
 
-    masked = re.sub(r"""'[^']*'|"(?:\\.|[^"\\])*\"""", mask, command)
+    masked = re.sub(quotes, mask, command)
     raw_tokens = [
         re.sub(r"\x00(\d+)\x00", lambda m: quoted[int(m.group(1))], raw)
         for raw in lex(False, masked)
@@ -1316,6 +1355,8 @@ def _shell_command_segments(command: str) -> tuple[list[tuple[str, list[str]]], 
             elif pending_separator is not None and separator != "\n":
                 raise ValueError("ambiguous consecutive shell separators")
         else:
+            if literal_first_word and not tokens and raw != token:
+                raise ValueError("nonliteral first shell word")
             if not tokens and segments and pending_separator is not None:
                 separators.append(pending_separator)
                 pending_separator = None
@@ -1339,6 +1380,149 @@ def _shell_command_segments(command: str) -> tuple[list[tuple[str, list[str]]], 
         ):
             raise ValueError("cannot prove repository target across grouped cd")
     return segments, separators
+
+
+def literal_graphql_query(tokens: list[str]) -> bool:
+    """Prove one inline GraphQL query with no alternate payload or operation selector."""
+    if tokens[:3] != ["gh", "api", "graphql"]:
+        return False
+    fields: dict[str, str] = {}
+    index = 3
+    while index < len(tokens):
+        option = tokens[index]
+        index += 1
+        if option in {"--paginate", "--slurp"}:
+            continue
+        if index >= len(tokens):
+            return False
+        value = tokens[index]
+        index += 1
+        if option in {"--jq", "-q"}:
+            continue
+        if option not in {"-f", "-F", "--raw-field", "--field"}:
+            return False
+        key, sep, field = value.partition("=")
+        if (not sep or not re.fullmatch(r"[A-Za-z_]\w*", key) or key in fields
+                or key in {"operationName", "extensions"}):
+            return False
+        if key == "query":
+            if option not in {"-f", "--raw-field"}:
+                return False  # typed fields can load files or expand placeholders
+        elif not re.fullmatch(r"[A-Za-z0-9_./+=:-]+", field):
+            return False
+        fields[key] = field
+
+    document = fields.get("query", "").strip()
+    if '"""' in document:
+        return False
+    document = re.sub(r'"[^"\\\r\n]*"', '0', document)
+    prefix, opening, selection = document.partition("{")
+    if (not opening or not re.fullmatch(r"(?:query(?:\s+[A-Za-z_]\w*)?\s*(?:\([^{}]*\)\s*)?)?", prefix.strip())
+            or not re.fullmatch(r"[A-Za-z0-9_\s$!&(),.:=@{}\[\]+-]+", document)):
+        return False
+    depth = 1
+    for index, char in enumerate(selection):
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return not selection[index + 1 :].strip()
+    return False
+
+
+def literal_rg_search(tokens: list[str]) -> bool:
+    if tokens[0] != "rg" or os.environ.get("RIPGREP_CONFIG_PATH"):
+        return False
+    values = {"-g", "--glob", "-e", "--regexp", "-m", "--max-count"}
+    switches = {"--files", "--hidden", "--no-config", "--no-ignore", "--line-number", "--fixed-strings"}
+    args = iter(tokens[1:])
+    for token in args:
+        if token == "--":
+            return True
+        if token in values:
+            if next(args, "-").startswith("-"):
+                return False
+        elif token.startswith("-") and token not in switches and not re.fullmatch(r"-[niIlSFlw]+", token):
+            return False
+    return True
+
+
+def literal_fastmcp_inspection(tokens: list[str]) -> bool:
+    if tokens[:6] != ["uv", "run", "--offline", "--locked", "python", "-c"] or len(tokens) != 7:
+        return False
+    try:
+        lines = ast.unparse(ast.parse(tokens[6])).splitlines()
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    return bool(lines) and all(re.fullmatch(
+        r"import (?:inspect|fastmcp)|from fastmcp import FastMCP|"
+        r"from importlib\.metadata import version|print\(version\('fastmcp'\)\)|"
+        r"print\(fastmcp\.__version__\)|"
+        r"print\(inspect\.signature\((?:fastmcp\.)?FastMCP(?:\.(?:__init__|run|run_async))?\)\)",
+        line) for line in lines)
+
+
+# [2026-12-16][fix] 項目997の問1A。レビュー照会、検索のglob、FastMCPの引数確認で
+# 実行データをGit命令と誤認した。正規の引数を静的に証明できる読み取りだけ許可する。
+# POSTを一律許可したり、Pythonのペイロード判定を外したりすると書込みも通るため、
+# 引用・コマンド境界を既存lexerで照合できない入力は既存の検査へ渡す。
+def literal_read_checks(command: str) -> bool:
+    """Prove only the checks the general repository scanner cannot classify."""
+    try:
+        segments, _ = _shell_command_segments(command, literal_first_word=True, literal_data=True)
+    except ValueError:
+        return False
+    observed_check = False
+    for _, tokens in segments:
+        if literal_rg_search(tokens) or literal_graphql_query(tokens) or literal_fastmcp_inspection(tokens):
+            observed_check = True
+        elif tokens[0] in {"cat", "head", "wc"}:
+            continue
+        elif (tokens[:2] == ["sed", "-n"] and len(tokens) >= 4
+              and re.fullmatch(r"\d+(?:,\d+)?p", tokens[2])
+              and all(not value.startswith("-") for value in tokens[3:])):
+            continue
+        elif tokens[:2] in (["git", "rev-parse"], ["git", "ls-files"], ["git", "status"]):
+            continue
+        else:
+            return False
+    return observed_check
+
+
+# [2026-12-16][fix] 項目1304。設定照会を宛先変更として誤拒否した。
+# 既存lexerで全体を読み取りと証明できる形だけを通す。宛先変更判定の除外は
+# 書込みと混ざった入力にも効くため行わない。
+def literal_git_config_checks(command: str) -> bool:
+    """Recognize config lookups without changing the write-target checks for mixed commands."""
+    if not re.search(r"\bgit[ \t]+config[ \t]+", command):
+        return False
+    try:
+        segments, separators = _shell_command_segments(command, literal_first_word=True, literal_data=True)
+    except ValueError:
+        return False
+    if "|" in separators:
+        return False
+
+    observed_lookup = False
+    for _, tokens in segments:
+        if tokens[:2] == ["git", "config"]:
+            args = tokens[2:]
+            if args and args[0] in {"--global", "--local", "--system", "--worktree"}:
+                args = args[1:]
+            if args not in (["--list"], ["-l"]):
+                if args and args[0] in {"--get", "--get-all"}:
+                    args = args[1:]
+                if len(args) != 1 or not re.fullmatch(
+                    r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9_/-]+)*\.[A-Za-z][A-Za-z0-9-]*", args[0]
+                ):
+                    return False
+            observed_lookup = True
+        # Item 1302 also included a PR listing. Other operations use the normal checks.
+        elif (tokens[:3] != ["gh", "pr", "list"] or _REDIRECT_TOKENS.intersection(tokens)
+              or _segment_blocks_read_only_proof(tokens)):
+            return False
+    return observed_lookup
 
 
 def command_is_provably_read_only(command: str) -> bool:
@@ -1387,6 +1571,44 @@ _COMMAND_WORD_NAMES = frozenset({"git", "gh"})
 _COMMAND_POSITION_INDIRECTION_RE = re.compile(
     r"(?:^|[;&|({\n])[ \t]*(?:[A-Za-z_][A-Za-z0-9_]*=[^ \t;&|({]*[ \t]+)*[$`]"
 )
+
+
+def literal_python_stdin_paths(prefix: str) -> set[str] | None:
+    """Prove plain path assignments before a direct Python stdin heredoc."""
+    prefix = join_line_continuations(prefix)
+    # Do not infer values through shell control flow or executable expansion.
+    # A simple parameter reference may appear in an ordinary command argument.
+    without_simple_parameters = re.sub(r"\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\})", "", prefix)
+    if re.search(r"[$`#()\\<|&\r]", without_simple_parameters) or any(
+        not os.path.isabs(entry) for entry in os.get_exec_path()
+    ):
+        return None
+    try:
+        segments, separators = _shell_command_segments(prefix, literal_first_word=True)
+    except ValueError:
+        return None
+    if not segments or any(separator not in {";", "\n"} for separator in separators):
+        return None
+    # The hook itself uses python3 on the inherited PATH. An explicit path or
+    # a PATH change could run a different program with the heredoc as input.
+    if segments[-1][1] != ["python3", "-"]:
+        return None
+    paths: set[str] = set()
+    for _, tokens in segments[:-1]:
+        if len(tokens) == 1:
+            binding = re.fullmatch(r"([A-Za-z_][A-Za-z_0-9]*)=/[A-Za-z_0-9./-]*", tokens[0])
+            if binding:
+                name = binding[1]
+                if name == "PATH" or name.startswith(("PYTHON", "LD_", "DYLD_")):
+                    return None
+                if not name.startswith(("BASH_", "ZSH_")) and name not in {"_", "PWD", "OLDPWD", "IFS"}:
+                    paths.add(name)
+                continue
+        # Commands in the observed browser-client prelude do not assign the
+        # path variable. Unknown commands or shell forms invalidate the proof.
+        if tokens[0] not in {"cd", "curl", "sleep"}:
+            return None
+    return paths
 
 
 def command_mentions_git_or_gh(command: str) -> bool:
@@ -1561,7 +1783,7 @@ def _substitution_inner_may_write(inner: str) -> bool:
     return False
 
 
-def validate(command: str, base: Path) -> tuple[bool, str]:
+def validate(command: str, base: Path, *, literal_command: str | None = None) -> tuple[bool, str]:
     # [2026-10-07][fix] issue #2012: 行継続（`\`+改行）は検査の全段で
     #   shell が実行する連結済み形として扱う。ここで連結しないと、
     #   `git remote set-url <third> \`+改行+`&& git push` のような形で
@@ -1580,7 +1802,10 @@ def validate(command: str, base: Path) -> tuple[bool, str]:
     # 複合コマンドはここで許可する。証明不能な形（不透明ペイロード・shell
     # substitution・push/lfs/config・gh 書込み系・未知サブコマンド）は従来どおり
     # 下の fail-closed 解析へ送る。
-    if command_is_provably_read_only(command):
+    if command_is_provably_read_only(command) or (
+            literal_command is not None and literal_read_checks(literal_command)):
+        return True, ""
+    if literal_git_config_checks(command if literal_command is None else literal_command):
         return True, ""
     # [2026-10-04][fix] #3529: Git 実行禁止の worker でも pwd/cat を読めるよう、
     # 所有者照会は既存の read-only 証明後に行う。環境検査・書込検査は維持し、
@@ -1879,8 +2104,20 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--cwd", required=True)
     parser.add_argument("--command", required=True)
+    parser.add_argument("--literal-read-command")
+    parser.add_argument("--check-repository-free", action="store_true")
     args = parser.parse_args()
-    allowed, reason = validate(args.command, Path(args.cwd).resolve())
+    if args.check_repository_free:
+        command = join_line_continuations(args.command)
+        if command_mentions_git_or_gh(command):
+            return 3
+        try:
+            _shell_command_segments(command)
+        except ValueError:
+            return 3
+        return 0
+    original = args.command if args.literal_read_command is None else args.literal_read_command
+    allowed, reason = validate(args.command, Path(args.cwd).resolve(), literal_command=original)
     if not allowed:
         print(reason)
         return 3

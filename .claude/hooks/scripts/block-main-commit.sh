@@ -583,11 +583,15 @@ fi
 #       判定用コピーを作る。実行用の COMMAND は変更せず、quote scanner / -C path 解決は従来どおり
 #       raw input を参照する。展開を含む本文は空白化せず、保守的に検出・拒否する。
 sanitize_git_data_args() {
-  COMMAND_TEXT="$1" python3 - <<'PY' 2>/dev/null || printf '%s' "$1"
+  if COMMAND_TEXT="$1" HOOK_RELEVANCE_VIEW="${2:-}" \
+    HOOK_GUARD_SOURCE="$SCRIPT_DIR/../lib/upstream-write-guard.py" python3 - <<'PY' 2>/dev/null; then
 import os
+import re
+import runpy
 import shlex
 
 text = os.environ.get("COMMAND_TEXT", "")
+relevance_view = os.environ.get("HOOK_RELEVANCE_VIEW") == "repository-relevance"
 mask = [False] * len(text)
 data_options = {"-m", "--message", "--body", "--body-file"}
 
@@ -717,8 +721,6 @@ for start, end, raw in tokens:
 #   - 同一パイプラインに python3/sh/bash/node 等の不透明実行名、または
 #     $VAR 等の特定不能な実行名がある（body がその stdin プログラムになる）
 #   - 非引用デリミタ（<<EOF）で本体に $(...) / バッククォートがある（実行される）
-import re
-
 _OPAQUE_SINKS = {
     "node", "nodejs", "ruby", "perl", "php", "lua", "osascript", "expect",
     "eval", "env", "xargs", "source", ".",
@@ -840,7 +842,7 @@ def consume_heredoc_bodies(start):
     パイプラインに不透明実行が無く、本体に置換が無いものだけ mask する。
     非シェル系インタプリタの stdin になる引用本体は単一引用の文字列へ変換する。"""
     cur = start
-    for delim, strip_mode, quoted in pending:
+    for delim, strip_mode, quoted, python_stdin_at in pending:
         body_start = cur
         danger = False
         end = None
@@ -866,8 +868,35 @@ def consume_heredoc_bodies(start):
             scan = nl + 1
         if end is None:
             end = n
-        if (quoted and term_start is not None and term_start > body_start
-                and group_nonshell and not group_shell):
+        matches = []
+        # [2026-12-02][fix] #5380: Python stdin code can open a response file
+        # such as open("$RESPONSE/path"). The coarse relevance scan mistakes
+        # that parenthesis for a shell group and checks the wrong grammar.
+        # For that scan only, hide the opening parenthesis of a file read in
+        # a heredoc attached directly to Python stdin. Removing the whole body
+        # could hide repository words; executable expansions stay visible too.
+        if relevance_view and term_start is not None and python_stdin_at is not None and not group_shell and not danger:
+            matches = list(heredoc_open_argument.finditer(text, body_start, term_start))
+            body = text[body_start:term_start]
+            if strip_mode == "tabs":
+                body = re.sub(r"(?m)^\t+", "", body)
+            if matches and not python_open_calls_match(body, matches):
+                matches = []
+            if matches:
+                guard = runpy.run_path(os.environ["HOOK_GUARD_SOURCE"])
+                paths = guard["literal_python_stdin_paths"](text[:python_stdin_at])
+                if paths is None:
+                    matches = []
+                elif not quoted and (
+                    # Unquoted heredocs expand variables into executable code.
+                    text.count("$", body_start, term_start) != len(matches)
+                    or any((match["plain"] or match["braced"]) not in paths for match in matches)
+                ):
+                    matches = []
+            for match in matches:
+                mask[match.start("open_paren")] = True
+        if matches or (quoted and term_start is not None and term_start > body_start
+                       and group_nonshell and not group_shell):
             # 本体は実行コマンドではなく stdin の他言語プログラム。
             # `python3 -c '...'` と同等の不透明ペイロードとして単一引用で包み、
             # shell 構文解析だけを外す（言及・opaque 検査は有効のまま）。
@@ -894,6 +923,44 @@ stack = []
 pending = []
 group_opaque = group_shell = group_nonshell = False
 quote_wraps = []
+python_stdin_redirect = None
+heredoc_open_argument = re.compile(
+    r'(?<![\w.])open(?P<open_paren>\()[ \t]*"\$'
+    r'(?:(?P<plain>[A-Za-z_][A-Za-z_0-9]*)|\{(?P<braced>[A-Za-z_][A-Za-z_0-9]*)\})'
+    r'[A-Za-z_0-9./-]*"[ \t]*\)'
+)
+
+
+def python_open_calls_match(body, candidates):
+    import ast
+    import symtable
+
+    try:
+        tree = ast.parse(body)
+        scopes = [symtable.symtable(body, "<heredoc>", "exec")]
+    except (SyntaxError, ValueError):
+        return False
+    while scopes:
+        scope = scopes.pop()
+        if "open" in scope.get_identifiers():
+            symbol = scope.lookup("open")
+            if symbol.is_assigned() or symbol.is_imported() or symbol.is_parameter():
+                return False
+        scopes.extend(scope.get_children())
+    calls = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names):
+            return False
+        if (
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "open"
+            and len(node.args) == 1 and not node.keywords and isinstance(node.args[0], ast.Constant)
+        ):
+            source = ast.get_source_segment(body, node)
+            if source and heredoc_open_argument.fullmatch(source):
+                calls.append(source)
+    return sorted(match.group() for match in candidates) == sorted(calls)
+
+
 cmd_pos = True
 i = 0
 quote = None
@@ -1006,7 +1073,8 @@ while i < n:
             parsed = parse_heredoc_delim(k)
             if parsed is not None:
                 delim, quoted_delim, end = parsed
-                pending.append((delim, strip_mode, quoted_delim))
+                direct_python = i == python_stdin_redirect and re.match(r"[ \t]*(?:\n|$)", text[end:])
+                pending.append((delim, strip_mode, quoted_delim, i if direct_python else None))
                 i = end
                 continue
         i += 1
@@ -1029,6 +1097,10 @@ while i < n:
                     group_opaque = True
                 if base in _SHELL_SINKS:
                     group_shell = True
+                if relevance_view and word == "python3":
+                    stdin_arg = re.match(r"[ \t]+-[ \t]*(?=<<)", text[wend:])
+                    if stdin_arg:
+                        python_stdin_redirect = wend + stdin_arg.end()
                 if base.startswith("python") or base in _NON_SHELL_SINKS:
                     group_nonshell = True
                 cmd_pos = False
@@ -1062,11 +1134,134 @@ if len(text) in wrap_ends:
     out.append("'")
 print("".join(out), end="")
 PY
+    return 0
+  fi
+  [ "${2:-}" != repository-relevance ] || return 1
+  printf '%s' "$1"
 }
 
 # All regex-only git write searches below use this copy. Raw COMMAND remains the source for
 # quote-aware shell-control and effective path checks.
 COMMAND_FOR_GIT_MATCH="$(sanitize_git_data_args "$COMMAND")"
+
+# [2026-11-07][fix] 作業用ブランチへの force push も deny する（共通ルール CARD 01 に合わせる）。
+# 背景:
+#   依頼意図: 共通ルール CARD 01 は「force push はしない」、worktree-rule は「force-push はデフォルト禁止。
+#     必ずユーザー承認を得てから」と決めているのに、この hook は作業用ブランチへの
+#     force-with-lease 付き push（refspec 省略の bare push 含む）を通していた。ルールと hook の食い違いを解消する。
+#   守るべき業務ルール: AI の Bash からの force push はブランチが main かどうかに関係なく止める。
+#     必要なら本人が自分で打つ（AI の Bash を通らない）。
+#   他案不採用理由:
+#     1) ルールの方を直して force-with-lease を許す案B は伸太郎さんが選ばなかった（2026-11-07）。
+#     2) main 宛てだけ止める現状維持は、作業用ブランチの履歴を黙って書き換えられるため不採用。
+# 対応: push セグメントのトークンに -f / --force / --force-with-lease[=値] / --force-if-includes / 短縮束（-fu 等）、
+#   または先頭 + の refspec があれば、他の判定より先に deny する。
+#   後続の has_unsafe_push() 等の「通してよい旗」一覧は、この deny より後ろにあるため変更しない。
+push_has_force() {
+  local cmd segs seg args tok opt ch i skip_next end_opts repo_set
+  # 引数を読む前に、リダイレクトをまとめて消す（PR #4955 の Codex 5・6回目の指摘）。
+  #   2>&1 や >&2 の & でコマンドの区切りを誤らない（2>&1 --force を見落とさない）。
+  #   origin>push.log や > +push.log の出力先を、位置引数（リモート名・refspec）に数えない。
+  #   順番: fd の付け替え（2>&1・2>& 1・>& file）→ &>file → 普通の >file・>|file・<file。
+  #   語ごとに手当てすると穴が残るため、まとめて消す（>& の後ろは空白があっても出力先。Codex 7回目の指摘）。
+  # 行末の \ と改行（行の継続）は先に空白へつなぐ。AI は複数行の Bash を書くので、
+  # 次の行の --force を区切りの外に落とさない（PR #4955 で PM が見つけた見落とし）。
+  # パターンの中の \ はエスケープになるので、引用符つきの変数で文字どおりに比べる。
+  local line_cont=$'\\\n'
+  cmd="${COMMAND_FOR_GIT_MATCH//"$line_cont"/ }"
+  cmd=$(printf '%s\n' "$cmd" | sed -E \
+    -e 's/[0-9]*[<>]{1,2}&[[:space:]]*[^[:space:];&|<>]+/ /g' \
+    -e 's/&>{1,2}[[:space:]]*[^[:space:];&|<>]+/ /g' \
+    -e 's/[0-9]*[<>]{1,2}\|?[[:space:]]*[^[:space:];&|<>]+/ /g') || return 2
+  # [2026-12-10][fix] macOS grep can crash on this ERE. Awk keeps POSIX
+  # leftmost-longest matching and returns success even when nothing matches.
+  # A nonzero exit always prevents the caller from reaching the allow paths.
+  segs=$(printf '%s\n' "$cmd" | BMC_PUSH_SCAN_PATTERN="${GIT_CMD}[[:space:]]+push[^;&|]*" awk '
+    BEGIN { pattern = ENVIRON["BMC_PUSH_SCAN_PATTERN"] }
+    {
+      remaining = $0
+      while (match(remaining, pattern)) {
+        print substr(remaining, RSTART, RLENGTH)
+        # A later match still needs a separator from the original line.
+        remaining = "x" substr(remaining, RSTART + RLENGTH)
+      }
+    }
+  ') || return 2
+  [ -n "$segs" ] || return 1
+  while IFS= read -r seg; do
+    [ -z "$seg" ] && continue
+    # サブコマンドの push より前だけを外す。sed の ^.* は最長一致で、ブランチ名・リモート名の
+    # push まで消して --force を見落とすため使わない（PR #4955 の Codex 指摘）。
+    # bash の # は最短一致なので、いちばん左の「空白 push 空白」までを外す。
+    if [[ "$seg" == *[[:space:]]push[[:space:]]* ]]; then
+      args="${seg#*[[:space:]]push[[:space:]]}"
+    else
+      args=""
+    fi
+    set -f
+    # shellcheck disable=SC2086
+    set -- $args
+    set +f
+    skip_next=0
+    end_opts=0
+    repo_set=0
+    for tok in "$@"; do
+      # 値を取るオプションの次の語は値なので、force や + の判定に使わない。
+      if [ "$skip_next" = 1 ]; then
+        skip_next=0
+        continue
+      fi
+      # リダイレクトは上で消してある。消し残し（引用符の中の > など）は判定に使わない。
+      case "$tok" in
+        *'>'*|*'<'*) continue ;;
+      esac
+      if [ "$end_opts" = 0 ]; then
+        case "$tok" in
+          --) end_opts=1; continue ;;
+          --force|--force=*|--force-with-lease|--force-with-lease=*|--force-if-includes) return 0 ;;
+          # --repo の値は読み飛ばす。位置引数があると git はそちらをリポジトリにする
+          # （builtin/push.c: argc > 0 なら repo = argv[0]）ので、--repo は位置の数え方を変えない。
+          --repo|--push-option|--receive-pack|--exec) skip_next=1; continue ;;
+          --repo=*) continue ;;
+          --*) continue ;;
+          -?*)
+            # 短縮オプションは左から読む。-o は値を取るので、その後ろは値として扱う
+            # （-oforce-ci の f を force と取らない。PR #4955 の Codex 再指摘）。
+            opt="${tok#-}"
+            for ((i = 0; i < ${#opt}; i++)); do
+              ch="${opt:i:1}"
+              case "$ch" in
+                f) return 0 ;;
+                o)
+                  [ $((i + 1)) -eq ${#opt} ] && skip_next=1
+                  break
+                  ;;
+              esac
+            done
+            continue
+            ;;
+        esac
+      fi
+      # ここからは位置引数。git は --repo の有無に関係なく最初の1つをリポジトリ（リモート名）として読むので、
+      # 最初の1つは + の判定に使わない（+backup というリモート名の通常 push を止めない。
+      # PR #4955 の Codex 3・4回目の指摘）。2つ目以降が refspec で、先頭 + は強制更新。
+      if [ "$repo_set" = 0 ]; then
+        repo_set=1
+        continue
+      fi
+      case "$tok" in
+        +*) return 0 ;;
+      esac
+    done
+  done <<< "$segs"
+  return 1
+}
+
+if push_has_force; then
+  _emit_deny_with_telemetry '[hook:block-main-commit] force push は共通ルール（CARD 01）で禁止です。\n\nどうしても必要なら、理由を伸太郎さんに伝え、本人に `! git push --force-with-lease` を打ってもらってください。'
+elif [ "$?" -ne 1 ]; then
+  _emit_deny_with_telemetry '[hook:block-main-commit] 強制 push の検査を完了できなかったため停止しました。'
+fi
 
 # [2026-08-13][feat] third-party upstream への全writeを禁止し、forkを唯一のwrite先にする。
 # 背景:
@@ -1080,8 +1275,14 @@ UPSTREAM_GUARD_MSG='[hook:block-main-commit] third-party upstream への書込�
 # 検出理由に subcommand 名は既にあるが、先頭文言が「upstream 書込み禁止」だと原因を取り違える。
 # [2026-08-13][fix] issue #1746: shell substitution / opaque payload / piped cd の「own-repo 証明不能」も
 # 同じ分類不能系へ振る。deny 自体は維持し、fork 誘導文言だけ外す（HEREDOC 静的緩和はしない）。
-UNCLASSIFIED_GIT_GUARD_MSG='[hook:block-main-commit] Git 操作の書込先を安全に証明できないため停止しました。\n\nこれは third-party upstream への書込み検査とは別です。commit メッセージは git commit -F <file>、作業ディレクトリ変更は Shell の working_directory、パイプ付き複合は分割してください。read-only の既知サブコマンドだけを複合実行するか、書き込みが必要なら単発の明確な git/gh コマンドに分けてください。'
-guard_reason=$(python3 "$SCRIPT_DIR/../lib/upstream-write-guard.py" --cwd "$CWD" --command "$COMMAND_FOR_GIT_MATCH" 2>&1) || {
+UNCLASSIFIED_GIT_GUARD_MSG='[hook:block-main-commit] Git 操作の書込先を安全に証明できないため停止しました。\n\nこれは third-party upstream への書込み検査とは別です。commit メッセージは git commit -F <file>、作業ディレクトリ変更は Shell の working_directory、パイプ付き複合は分割してください。read-only の既知サブコマンドだけを複合実行するか、書き込みが必要なら単発の明確な git/gh コマンドに分けてください。\ngit の操作が無いなら、1つの操作ずつの短いコマンドに分けてください。'
+# Prove the narrower read checks using the original arguments, including any
+# executable shell syntax the legacy data mask might not preserve.
+guard_args=(--cwd "$CWD" --command="$COMMAND_FOR_GIT_MATCH")
+if [ "$COMMAND" != "$COMMAND_FOR_GIT_MATCH" ]; then
+  guard_args+=(--literal-read-command="$COMMAND")
+fi
+guard_reason=$(python3 "$SCRIPT_DIR/../lib/upstream-write-guard.py" "${guard_args[@]}" 2>&1) || {
   # [2026-10-06][fix] issue #3674: 「証明不能」系の拒否を third-party upstream 文言へ
   #   誤誘導しない。解析不能な複数行コマンド等は原因が upstream ではないため、
   #   upstream 文言は宛先 owner を解決できた上での境界違反（fork owner 不一致 /
@@ -1093,6 +1294,13 @@ guard_reason=$(python3 "$SCRIPT_DIR/../lib/upstream-write-guard.py" --cwd "$CWD"
       ;;
     *"bare push would update main"*)
       _emit_deny_with_telemetry "$DENY_MSG\n\n検出理由: $guard_reason"
+      ;;
+    "cannot safely parse repository command: ambiguous shell argument concatenation")
+      if ! relevance_command="$(sanitize_git_data_args "$COMMAND" repository-relevance)" ||
+        [ -z "$relevance_command" ] || [ "$relevance_command" = "$COMMAND_FOR_GIT_MATCH" ] ||
+        ! python3 "$SCRIPT_DIR/../lib/upstream-write-guard.py" --check-repository-free --cwd "$CWD" --command "$relevance_command"; then
+        _emit_deny_with_telemetry "$UNCLASSIFIED_GIT_GUARD_MSG\n\n検出理由: $guard_reason"
+      fi
       ;;
     *)
       _emit_deny_with_telemetry "$UNCLASSIFIED_GIT_GUARD_MSG\n\n検出理由: $guard_reason"
@@ -2558,11 +2766,26 @@ fi
 #   （set -u 下で unset 参照によるクラッシュを防ぐ）。解決できた dir が
 #   session cwd と別リポジトリ/別worktree のときだけ最終 deny を
 #   OTHER_TARGET_GIT_GUARD_MSG へ振り分ける。
+# Linked worktrees share local config. A core.worktree entry can redirect writes
+# even when the intended checkout and its branch were resolved correctly.
+check_shared_worktree_config() {
+  local target="$1" status
+  if git -C "$target" config --local --includes --get core.worktree >/dev/null 2>&1; then
+    _emit_deny_with_telemetry "Shared Git configuration contains core.worktree; Git write stopped."
+  else
+    status=$?
+    if [ "$status" -ne 1 ]; then
+      _emit_deny_with_telemetry "Cannot verify shared Git configuration; Git write stopped."
+    fi
+  fi
+}
+
 unresolved_git_target=0
 resolved_eff_dir=""
 if command_targets_other_dir; then
   eff_dir_a="$(effective_target_dir)"
   if [ -n "$eff_dir_a" ]; then
+    check_shared_worktree_config "$eff_dir_a"
     eff_branch="$(git -C "$eff_dir_a" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
     if [ -n "$eff_branch" ] && [ "$eff_branch" != "main" ] && ! has_unsafe_push "$eff_dir_a"; then
       exit 0  # 別 worktree/別リポの feature への commit / 安全な非 main push（refspec 省略含む）→ 許可
@@ -2570,6 +2793,7 @@ if command_targets_other_dir; then
   fi
   eff_dir_b="$(single_git_c_target_dir)"
   if [ -n "$eff_dir_b" ]; then
+    check_shared_worktree_config "$eff_dir_b"
     eff_branch="$(git -C "$eff_dir_b" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
     if [ -n "$eff_branch" ] && [ "$eff_branch" != "main" ] && ! has_unsafe_push "$eff_dir_b"; then
       exit 0  # 単発 `git -C <feature> commit/push` は -C が対象 git へだけ効くため許可
@@ -2577,6 +2801,7 @@ if command_targets_other_dir; then
   fi
   eff_dir_c="$(consistent_git_c_target_dir)"
   if [ -n "$eff_dir_c" ]; then
+    check_shared_worktree_config "$eff_dir_c"
     eff_branch="$(git -C "$eff_dir_c" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
     if [ -n "$eff_branch" ] && [ "$eff_branch" != "main" ] && ! has_unsafe_push "$eff_dir_c"; then
       exit 0  # 同一 -C 先への add && commit 等の複合（issue #1672）
@@ -2586,6 +2811,7 @@ if command_targets_other_dir; then
   #   書込先は session cwd と証明できる。$CWD を返すので以降は cwd の branch で判定される。
   eff_dir_d="$(session_cwd_target_dir)"
   if [ -n "$eff_dir_d" ]; then
+    check_shared_worktree_config "$eff_dir_d"
     eff_branch="$(git -C "$eff_dir_d" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
     if [ -n "$eff_branch" ] && [ "$eff_branch" != "main" ] && ! has_unsafe_push "$eff_dir_d"; then
       exit 0  # 書込は session cwd(非 main)宛てと証明できた → 許可
@@ -2604,6 +2830,9 @@ fi
 #   `git -C /other push origin feature` (CWD=main) など希少な workflow を deny する副作用は
 #   メイン保護のため許容（自然なワークフローは /other へ cd して実行）。
 if echo "$COMMAND_FOR_GIT_MATCH" | grep -qE "${GIT_CMD}[[:space:]]+(commit|push)"; then
+  if [ "$unresolved_git_target" = 0 ] && [ -z "$resolved_eff_dir" ]; then
+    check_shared_worktree_config "$CWD"
+  fi
   # [2026-08-27][fix] unresolved_git_target=1（解決関数が全て空）のときだけ分類不能文言。
   #   それ以外（cwd=main の直接操作、-C 先は解決できたが main 向け/曖昧refspecだった等）は
   #   従来どおり main 保護の DENY_MSG。

@@ -143,6 +143,134 @@ expect_decision "broken JSON passes (exit 0, no output)" pass \
   '{not json'
 expect_decision "empty stdin passes (exit 0, no output)" pass ""
 
+# [2026-11-06] 本人の画面を変える agent-desktop 命令（--headed なし）
+Q="'"
+B_PRESS_NOTARGET="agent-desktop batch ${Q}[{\"command\":\"click\",\"args\":{\"ref_id\":\"@e1\"}},{\"command\":\"press\",\"args\":{\"combo\":\"tab\"}}]${Q}"
+B_PRESS_OK="agent-desktop batch ${Q}[{\"command\":\"press\",\"args\":{\"combo\":\"tab\",\"app\":\"X\"}}]${Q}"
+B_PRESS_CMD="agent-desktop batch ${Q}[{\"command\":\"press\",\"args\":{\"combo\":\"cmd+c\",\"app\":\"X\"}}]${Q}"
+B_FOCUS="agent-desktop batch ${Q}[{\"command\":\"focus-window\",\"args\":{\"app\":\"X\"}}]${Q}"
+B_ACTIVATE="agent-desktop batch ${Q}[{\"command\":\"launch\",\"args\":{\"app\":\"X\",\"activate\":true}}]${Q}"
+B_TYPE_OK="agent-desktop batch ${Q}[{\"command\":\"type\",\"args\":{\"ref_id\":\"@e2\",\"text\":\"a (b) ; c | d\"}}]${Q} --stop-on-error"
+B_TYPE_CLOSE="agent-desktop batch ${Q}[{\"command\":\"type\",\"args\":{\"ref_id\":\"@e2\",\"text\":\"x; y\"}},{\"command\":\"close-app\",\"args\":{\"app\":\"X\"}}]${Q}"
+B_OK_TRAILING="$B_PRESS_OK && echo [done]"
+B_VAR="agent-desktop batch \"\$STEPS\" --stop-on-error"
+B_SUBST="agent-desktop batch \"\$(cat steps.json)\""
+B_VAR_LATER_JSON="agent-desktop batch \"\$STEPS\"; echo ${Q}[]${Q}"
+B_VAR_NEWLINE_JSON="agent-desktop batch \"\$STEPS\"
+echo ${Q}[]${Q}"
+B_OPTS_FOCUS="env A=1 agent-desktop --session s batch --timeout-ms 500 \"[{\\\"command\\\":\\\"focus-window\\\",\\\"args\\\":{\\\"app\\\":\\\"X\\\"}}]\""
+B_DQ_VAR_COMBO="agent-desktop batch \"[{\\\"command\\\":\\\"press\\\",\\\"args\\\":{\\\"combo\\\":\\\"\$COMBO\\\",\\\"app\\\":\\\"X\\\"}}]\""
+B_DQ_VAR_CMD="agent-desktop batch \"[{\\\"command\\\":\\\"\$ACTION\\\",\\\"args\\\":{\\\"app\\\":\\\"X\\\"}}]\""
+B_OVERLAY="agent-desktop batch ${Q}[{\"command\":\"cursor-overlay\",\"args\":{\"command\":\"enable\"}}]${Q}"
+
+# --- ask: 前面・窓・クリップボード・キーを変える命令 ---
+for cmd in \
+  "agent-desktop focus-window --app Orca" \
+  "agent-desktop press cmd+s" \
+  "agent-desktop press cmd+s --app Orca" \
+  "agent-desktop press shift+cmd+c --app Orca" \
+  "agent-desktop press ctrl+shift+z --window-id=w-1" \
+  "agent-desktop --session s1 press tab" \
+  "agent-desktop press return && agent-desktop snapshot --app Finder" \
+  "agent-desktop launch Orca --activate" \
+  "agent-desktop clipboard-set -- --help" \
+  "agent-desktop clipboard-clear" \
+  "agent-desktop permissions --guide" \
+  "agent-desktop permissions --request" \
+  "agent-desktop cursor-overlay enable" \
+  "agent-desktop --session s1 cursor-overlay enable --agent-id a1" \
+  "$B_OVERLAY" \
+  "cd /tmp && agent-desktop maximize --app X" \
+  "bash -c \"agent-desktop focus-window --app X\"" \
+  "bash -lc \"agent-desktop focus-window --app Orca\"" \
+  "zsh -ec \"agent-desktop clipboard-clear\"" \
+  "npx agent-desktop close-app Orca" \
+  "/Users/shintaro/.npm-global/bin/agent-desktop minimize --app X" \
+  "echo <(agent-desktop focus-window)" \
+  "$B_PRESS_NOTARGET" \
+  "$B_PRESS_CMD" \
+  "$B_FOCUS" \
+  "$B_ACTIVATE" \
+  "$B_TYPE_CLOSE" \
+  "$B_VAR" \
+  "$B_SUBST" \
+  "$B_VAR_LATER_JSON" \
+  "$B_VAR_NEWLINE_JSON" \
+  "$B_OPTS_FOCUS" \
+  "$B_DQ_VAR_COMBO" \
+  "$B_DQ_VAR_CMD" \
+  "npx -y agent-desktop focus-window --app X" \
+  "env -u DEBUG agent-desktop focus-window --app X" \
+  "sudo -u bob agent-desktop clipboard-clear" \
+  "agent-desktop --session \"s;1\" focus-window --app X" \
+  "agent-desktop \"\$SUB\" --app X" \
+  "agent-desktop press \"\$(echo cmd+q)\" --app X"; do
+  expect_decision "disruptive default -> ask: $cmd" ask "$(mk_payload Bash "$cmd" default)"
+done
+expect_decision "Shell agent-desktop focus-window default -> ask" ask \
+  "$(mk_payload Shell "agent-desktop focus-window --app Orca" default)"
+
+# --- deny: 確認が出せない動かし方 ---
+expect_decision "agent-desktop focus-window bypassPermissions -> deny" deny \
+  "$(mk_payload Bash "agent-desktop focus-window --app Orca" bypassPermissions)"
+expect_decision "agent-desktop press cmd+c --app dontAsk -> deny" deny \
+  "$(mk_payload Bash "agent-desktop press cmd+c --app Orca" dontAsk)"
+expect_decision "FORCE_DENY=1 agent-desktop clipboard-set -> deny" deny \
+  "$(mk_payload Bash "agent-desktop clipboard-set hello" default)" \
+  "BLOCK_PHYSICAL_POINTER_FORCE_DENY=1"
+expect_decision "batch focus-window bypassPermissions -> deny" deny \
+  "$(mk_payload Bash "$B_FOCUS" bypassPermissions)"
+
+# --- pass: 背面のまま読む・押す命令と、文中の語 ---
+for cmd in \
+  "agent-desktop press return --app Orca" \
+  "agent-desktop press shift+tab --window-id=w-1" \
+  "agent-desktop --session=s1 press tab --app X" \
+  "agent-desktop press tab --app cmd+Tools" \
+  "agent-desktop snapshot --app Orca" \
+  "agent-desktop launch Orca" \
+  "agent-desktop focus-window --help" \
+  "agent-desktop clipboard-get" \
+  "agent-desktop permissions" \
+  "agent-desktop cursor-overlay disable" \
+  "agent-desktop cursor-overlay --help" \
+  "grep -n \"agent-desktop press\" SKILL.md" \
+  "git commit -m \"agent-desktop focus-window を止める\"" \
+  "grep -n \"agent-desktop batch [\" x" \
+  "echo \"agent-desktop focus-window の説明\"" \
+  "$B_PRESS_OK" \
+  "$B_TYPE_OK" \
+  "$B_OK_TRAILING" \
+  "npx -y agent-desktop snapshot --app X" \
+  "agent-desktop --session \"s;1\" snapshot --app X" \
+  "agent-desktop type @e2 \"\$MSG\""; do
+  expect_decision "background default -> pass: $cmd" pass "$(mk_payload Bash "$cmd" default)"
+done
+
+# --- 理由文の案内が理由別になっていること ---
+expect_reason_contains() {
+  local name="$1" needle="$2" payload="$3" out
+  out="$(printf '%s' "$payload" | bash "$SCRIPT" 2>&1)" || true
+  if OUT="$out" NEEDLE="$needle" python3 -c '
+import json, os, sys
+r = json.loads(os.environ["OUT"])["hookSpecificOutput"]["permissionDecisionReason"]
+sys.exit(0 if os.environ["NEEDLE"] in r else 1)' 2>/dev/null; then
+    printf '[PASS] %s\n' "$name"
+    PASS=$((PASS + 1))
+  else
+    printf '[FAIL] %s: %s\n' "$name" "$out"
+    FAIL=$((FAIL + 1))
+  fi
+}
+expect_reason_contains "no-target press reason suggests --app" "--app か --window-id" \
+  "$(mk_payload Bash "agent-desktop press tab" default)"
+expect_reason_contains "cmd press reason suggests ref ops" "ref の操作" \
+  "$(mk_payload Bash "agent-desktop press cmd+c --app Orca" default)"
+expect_reason_contains "focus-window reason suggests snapshot --app" "snapshot --app" \
+  "$(mk_payload Bash "agent-desktop focus-window --app Orca" default)"
+expect_reason_contains "unreadable batch reason asks for inline JSON" "直接書いて" \
+  "$(mk_payload Bash "$B_VAR" default)"
+
 # --- 設定断片が JSON として読めること ---
 for cfg in \
   "$(cd "$(dirname "$0")/.." && pwd)/settings/block-physical-pointer.json" \

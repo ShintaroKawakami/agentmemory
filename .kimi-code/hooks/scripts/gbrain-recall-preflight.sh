@@ -67,6 +67,208 @@ if [ -n "$_now_jst" ]; then
   fi
 fi
 
+# [2026-11-18][feat] Issue #5142: 同じ作業フォルダで別の claude が動いていたら1回だけ知らせる。
+# 背景:
+#   - ユーザー依頼意図: Orca で同じ会話を `claude --resume <id> --fork-session` として端末側にも
+#     開いた時、2つの Claude が同じ作業場所（同じ worktree・同じ Git 管理外の成果物フォルダ）で
+#     同じ文書の作り直しを同時に進め、気づかなければ片方の変更が消える所だった。発言のたびに
+#     同じ cwd の別 claude プロセスを機械検知し、書き込み前に分担を決めさせたい（Issue #5142）。
+#   - 守るべき業務ルール: 新しい hook（settings 配線）は増やさず、全 PJ に配線済みの本 hook に
+#     相乗りする（「新しい hook は増やさず、既存の UserPromptSubmit の見張りに足す」）。
+#     発火語に関係なく毎回軽く調べ、該当した時だけ短く出す（止めない）。セッション1回スロットルは
+#     XDG cache のマーカーで行いリポを dirty にしない（#1701 教訓）。検知が失敗しても発言の処理を
+#     止めない（python 呼び出しに || true・python 内の全経路で exit 0 の fail-open）。
+#   - 他案不採用理由: 自分の claude 祖先が見つかる時だけ検知する（Codex 等では自分を特定できず
+#     無言で終わる）。自分の子プロセス（サブエージェント）と、親が同じプロセス（同一起動元の兄弟）
+#     は数えない（Issue #5142 の受け入れ条件どおり）。
+#   - テスト用の差し替え口: AGENT_HUB_CONCURRENT_CLAUDE_TABLE（pid/ppid/comm/cwd の TSV）、
+#     AGENT_HUB_CONCURRENT_CLAUDE_SELF_PID（自分 pid）、AGENT_HUB_CONCURRENT_CLAUDE_CACHE
+#     （マーカー置き場）、AGENT_HUB_CONCURRENT_CLAUDE_DISABLE=1（本検知だけを止める）。
+HOOK_INPUT="$RAW_INPUT" command python3 - <<'PY' || true
+import hashlib
+import json
+import os
+import subprocess
+
+try:
+    if os.environ.get("AGENT_HUB_CONCURRENT_CLAUDE_DISABLE", "0") == "1":
+        raise SystemExit(0)
+
+
+    def _payload(text):
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+
+
+    def _is_claude(comm):
+        return os.path.basename(comm or "") in {"claude", "claude.exe"}
+
+
+    def _parse_table(text):
+        rows = {}
+        for line in text.splitlines():
+            parts = line.split("\t")
+            if len(parts) < 4:
+                continue
+            try:
+                pid, ppid = int(parts[0]), int(parts[1])
+            except ValueError:
+                continue
+            rows[pid] = (ppid, parts[2].strip(), parts[3].strip())
+        return rows
+
+
+    def _probe_cwds(pids):
+        cwds = {}
+        if not pids:
+            return cwds
+        try:
+            result = subprocess.run(
+                ["lsof", "-a", "-d", "cwd", "-Fpn", "-p", ",".join(str(p) for p in pids)],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except Exception:
+            return cwds
+        current = None
+        for line in result.stdout.splitlines():
+            if line.startswith("p"):
+                try:
+                    current = int(line[1:])
+                except ValueError:
+                    current = None
+            elif line.startswith("n") and current is not None:
+                cwds[current] = line[1:]
+        return cwds
+
+
+    def _probe_table():
+        try:
+            result = subprocess.run(
+                ["ps", "-axo", "pid=,ppid=,comm="],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except Exception:
+            return {}
+        if result.returncode != 0:
+            return {}
+        rows = {}
+        claude_pids = []
+        for line in result.stdout.splitlines():
+            parts = line.split(None, 2)
+            if len(parts) < 3:
+                continue
+            try:
+                pid, ppid = int(parts[0]), int(parts[1])
+            except ValueError:
+                continue
+            comm = os.path.basename(parts[2].strip())
+            rows[pid] = (ppid, comm, "")
+            if comm in {"claude", "claude.exe"}:
+                claude_pids.append(pid)
+        for pid, cwd in _probe_cwds(claude_pids).items():
+            if pid in rows:
+                rows[pid] = (rows[pid][0], rows[pid][1], cwd)
+        return rows
+
+
+    def _table():
+        fixture = os.environ.get("AGENT_HUB_CONCURRENT_CLAUDE_TABLE", "").strip()
+        if fixture:
+            with open(fixture, encoding="utf-8") as fh:
+                return _parse_table(fh.read())
+        return _probe_table()
+
+
+    def _ancestors(rows, start, limit=64):
+        chain = []
+        seen = set()
+        current = start
+        while len(chain) < limit:
+            row = rows.get(current)
+            if row is None:
+                break
+            ppid = row[0]
+            if ppid <= 0 or ppid == current or ppid in seen:
+                break
+            seen.add(ppid)
+            chain.append(ppid)
+            current = ppid
+        return chain
+
+
+    payload = _payload(os.environ.get("HOOK_INPUT", ""))
+    rows = _table()
+    if not rows:
+        raise SystemExit(0)
+
+    raw_self = os.environ.get("AGENT_HUB_CONCURRENT_CLAUDE_SELF_PID", "").strip()
+    self_pid = int(raw_self) if raw_self.isdigit() else os.getpid()
+    chain = [self_pid] + _ancestors(rows, self_pid)
+    my_claude = next(
+        (pid for pid in chain if _is_claude(rows.get(pid, (0, "", ""))[1])),
+        None,
+    )
+    if my_claude is None:
+        raise SystemExit(0)
+    my_ppid = rows[my_claude][0]
+    family = set(chain)
+
+    cwd_value = payload.get("cwd")
+    if not isinstance(cwd_value, str) or not cwd_value.strip():
+        cwd_value = os.getcwd()
+    my_cwd = os.path.realpath(cwd_value)
+
+    hits = []
+    for pid, (ppid, comm, cwd) in rows.items():
+        if not _is_claude(comm) or pid in family or ppid == my_ppid:
+            continue
+        if my_claude in _ancestors(rows, pid):
+            continue
+        if not cwd or os.path.realpath(cwd) != my_cwd:
+            continue
+        hits.append(pid)
+    if not hits:
+        raise SystemExit(0)
+
+    session_id = payload.get("session_id") or payload.get("sessionId") or ""
+    if isinstance(session_id, str) and session_id:
+        key = hashlib.sha256(session_id.encode("utf-8", errors="surrogatepass")).hexdigest()[:16]
+    else:
+        key = f"pid-{my_claude}"
+    cache_base = os.environ.get("AGENT_HUB_CONCURRENT_CLAUDE_CACHE", "").strip() or os.path.join(
+        os.environ.get("XDG_CACHE_HOME", "") or os.path.join(os.path.expanduser("~"), ".cache"),
+        "agent-hub",
+        "hooks",
+        "concurrent-claude",
+    )
+    marker_dir = os.path.join(cache_base, hashlib.sha256(my_cwd.encode("utf-8", errors="surrogatepass")).hexdigest()[:16])
+    marker = os.path.join(marker_dir, key)
+    if os.path.exists(marker):
+        raise SystemExit(0)
+    try:
+        os.makedirs(marker_dir, exist_ok=True)
+        with open(marker, "w", encoding="utf-8") as fh:
+            fh.write("notified\n")
+    except Exception:
+        pass  # 永続化に失敗しても通知は出す（見逃すより毎回の短い通知を選ぶ）
+
+    print("concurrent-claude notice:")
+    print("- 同じ作業場所（cwd）で別の Claude が動いています。")
+    print("- 書き込む前に ListAgents で相手を確かめ、SendMessage で分担を決めてください。")
+    print("- 本人への報告では「この会話の写し（同じ Claude）」のように、何の事かを先に書いてください。")
+except SystemExit:
+    raise
+except Exception:
+    raise SystemExit(0)
+PY
+
 HOOK_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../lib" 2>/dev/null && pwd || true)"
 HOOK_INPUT="$RAW_INPUT" HOOK_LIB_DIR="$HOOK_LIB_DIR" command python3 - <<'PY'
 import json

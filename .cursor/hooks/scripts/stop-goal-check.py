@@ -291,7 +291,8 @@ BLOCK_REASON = (
     " 既存の TaskList と transcript（compaction summary 含む）を確認し、未完了の作業を進めてください。"
     " プラン文書の未起票項目だけを 1行=1タスクで起票してください。"
     " 本人の返事が要る項目は、進捗ページ（~/AI-Work/status/<PJ>.html）の台帳（const D の ledger）に"
-    " s='hold'・who='伸太郎殿' で書き、終わった行は s='done' に更新してください（§6・skills/session-status）。"
+    " s='hold'・who='伸太郎殿'・ask='<id>' で書き、同じ id の質問（q と2つ以上の opts）を asks に置き、"
+    "終わった行は s='done' に更新してください（§6・skills/session-status）。"
     " チャットには短い地図と進捗ページの URL だけを書き、表や札を並べないでください。"
     " 進捗ページを使えない環境だけ、本文に台帳照合の文と、行頭からの [返事待ち] 担当=伸太郎殿 〇〇 の行を書いてください。"
     " Markdown 台帳は「状態」列を持つ表で書いてください（箇条書きのチェックボックスは読めず未完了扱い）。"
@@ -1438,10 +1439,9 @@ def _status_page_candidates(scoped: list[Any]) -> list[Path]:
     return [Path(path) for path in found]
 
 
-def _status_page_ledger(path: Path) -> list[Any] | str:
-    """進捗ページの const D の ledger（行の配列）。
-    const D 無し・ledger キー無しは "absent"（進捗ページではない・証拠なし）、
-    const D はあるが読めない・壊れている時は "unreadable"。"""
+def _status_page_data(path: Path) -> dict[str, Any] | str:
+    """進捗ページの const D（object リテラル）。
+    const D 無しは "absent"、読めない・壊れている時は "unreadable"。"""
     try:
         if path.stat().st_size > _STATUS_PAGE_MAX_BYTES:
             return "unreadable"
@@ -1452,12 +1452,91 @@ def _status_page_ledger(path: Path) -> list[Any] | str:
         data = _JsLiteralParser(text, match.end()).value()
     except (OSError, ValueError, _JsLiteralError, RecursionError):
         return "unreadable"
-    if not isinstance(data, dict):
-        return "unreadable"
+    return data if isinstance(data, dict) else "unreadable"
+
+
+def _status_page_ledger(path: Path) -> list[Any] | str:
+    """進捗ページの const D の ledger（行の配列）。
+    const D 無し・ledger キー無しは "absent"（進捗ページではない・証拠なし）、
+    const D はあるが読めない・壊れている時は "unreadable"。"""
+    data = _status_page_data(path)
+    if isinstance(data, str):
+        return data
     if "ledger" not in data:
         return "absent"                                # ledger キーの無い旧ページは証拠にならない
     rows = data["ledger"]
     return rows if isinstance(rows, list) else "unreadable"
+
+
+# [2026-11-06][fix] 本人の番の待ち行には、その場で押せる返事のボタンを必ず付ける。
+#   背景: 伸太郎殿発言 2026-11-03 / 2026-11-06（2回）「待ちが伸太郎殿なのにボタンが無くて押せない」。
+#     これまで hold 行は担当（who）が空でなければ完了扱いで、asks（返事のボタン）が空でも通っていた。
+#     そのうえ阻止文が「s='hold'・who='伸太郎殿' で書け」とだけ教え、ボタンの無い待ち行を量産した
+#     （~/AI-Work/status の 20 ページで確認）。ページだけ直して正本を直さず、3回目が来た。
+#   守るべき業務ルール: 担当が本人（伸太郎・本人）の hold 行は ask='<id>' を持ち、その id の asks 項目が
+#     q（質問）と2つ以上の opts（選択肢）を持つこと。満たさなければ、他の終了根拠があっても止める。
+#     この止め方は人待ちの重複抑制に載せない（毎回止める）。日付待ち・別プラン待ちは who に
+#     '日付 11/9' '別プラン' のように本人以外を書く（本人の番ではないのでボタンは要らない）。
+#   他案不採用理由: 進捗ページの完了判定（根拠7）の中だけで見る案は、タスク一覧など先の根拠で通った時に
+#     ページを読まずに終わるため不採用。今回の Goal 中に書いたページだけを見るのは根拠7と同じ。
+_OWNER_TURN_RE = re.compile(r"伸太郎|本人")
+_NO_BUTTON_TAG = "返事のボタンなし"
+NO_BUTTON_REASON = (
+    "進捗ページの台帳に、担当が伸太郎殿なのに返事のボタンが無い待ち行があります。"
+    " 本人がその場で押せるように、その行に ask: '<id>' を付け、同じ id の質問を asks に"
+    " { id: '<id>', q: '〔質問〕', opts: ['〔選択肢A（おすすめ）〕', '〔選択肢B〕'] }（選択肢は2つ以上）で置いてください。"
+    " 本人の返事が要らない待ち（日付待ち・別プランで扱う等）は、who に '日付 11/9' '別プラン' のように"
+    " 本人以外を書いてください（skills/session-status）。"
+)
+
+
+def _valid_ask_ids(asks: Any) -> set[str]:
+    """q（質問）と2つ以上の opts（選択肢）を持つ asks 項目の id。"""
+    ids: set[str] = set()
+    if not isinstance(asks, list):
+        return ids
+    for ask in asks:
+        if not isinstance(ask, dict):
+            continue
+        ask_id, question, opts = ask.get("id"), ask.get("q"), ask.get("opts")
+        if not (isinstance(ask_id, str) and ask_id.strip()
+                and isinstance(question, str) and question.strip()
+                and isinstance(opts, list)):
+            continue
+        if sum(1 for opt in opts if isinstance(opt, str) and opt.strip()) >= 2:
+            ids.add(ask_id)
+    return ids
+
+
+def _status_page_missing_buttons(scoped: list[Any]) -> list[str]:
+    """今回の Goal 中に書いた進捗ページで、本人の番の hold 行に返事のボタンが無いものの
+    「パス（返事のボタンなし: 行名…）」一覧。読めないページはここでは扱わない（根拠7が止める）。"""
+    found: list[str] = []
+    for path in _status_page_candidates(scoped):
+        try:
+            if not path.is_file():
+                continue
+        except OSError:
+            continue
+        data = _status_page_data(path)
+        if isinstance(data, str) or not isinstance(data.get("ledger"), list):
+            continue
+        valid = _valid_ask_ids(data.get("asks"))
+        missing = []
+        for row in data["ledger"]:
+            if not isinstance(row, dict) or row.get("s") != "hold":
+                continue
+            who = row.get("who")
+            if not (isinstance(who, str) and _OWNER_TURN_RE.search(who)):
+                continue
+            ask = row.get("ask")
+            if isinstance(ask, str) and ask in valid:
+                continue
+            title = row.get("t")
+            missing.append(str(title)[:40] if isinstance(title, str) and title.strip() else "（名前なし）")
+        if missing:
+            found.append(f"{path}（{_NO_BUTTON_TAG}: " + "、".join(missing) + "）")
+    return found
 
 
 def _status_page_state(scoped: list[Any]) -> tuple[str, list[str], list[str]]:
@@ -2068,6 +2147,10 @@ def _evaluate(entries: list[Any], *, conversation_id: str = "",
     active, scoped, previous_ids = _goal_scope(entries)
     if not active:
         return False, "", [], [], []
+    # 本人の番の待ち行に返事のボタンが無い進捗ページは、他の根拠より先に止める（重複抑制しない）。
+    no_button = _status_page_missing_buttons(scoped)
+    if no_button:
+        return True, "", [], [], no_button
     # [2026-11-03][fix] Issue #3993(3): prose 経路の合格を scope 開始 uuid 付きで
     #   記録し、圧縮要約で証拠が範囲外になっても同じ Goal 範囲では認める。
     #   uuid が取れない範囲は記録・利用しない（同名 Goal のやり直しに旧合格を使い回せない）。
@@ -2245,6 +2328,8 @@ def main() -> int:
     # 権限の拒否で読めなかった台帳は、止める時の阻止文にパスと理由を出す（Issue #4344）。
     # open と判定した進捗ページも、止める時の阻止文にパスと理由を出す（Issue #4830）。
     reason = _strip_approval_assumed(BLOCK_REASON)
+    if any(_NO_BUTTON_TAG in page for page in open_pages):
+        reason = NO_BUTTON_REASON + " " + reason
     if denied:
         reason += (" 権限の拒否で読めない台帳は証拠から外しました: "
                    + "、".join(denied)

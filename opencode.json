@@ -4,23 +4,6 @@
     "AGENTS.md"
   ],
   "mcp": {
-    "agentmemory": {
-      "type": "local",
-      "enabled": true,
-      "command": [
-        "/bin/bash",
-        "/Users/shintaro/business/AGENT-HUB/scripts/agentmemory-mcp-remote.sh",
-        "agentmemory"
-      ]
-    },
-    "agentmemory-project-router": {
-      "type": "local",
-      "enabled": true,
-      "command": [
-        "/bin/bash",
-        "/Users/shintaro/business/AGENT-HUB/scripts/agentmemory-project-router-stdio.sh"
-      ]
-    },
     "ai-worker-mcp": {
       "type": "local",
       "enabled": true,
@@ -35,14 +18,6 @@
       "headers": {
         "X-API-Key": "{env:CODEBASE_CONTEXT_ENGINE_MCP_API_KEY}",
         "X-Client-Name": "opencode"
-      }
-    },
-    "jtt-box": {
-      "type": "remote",
-      "enabled": true,
-      "url": "https://jtt-box.jtt.cafe/api/mcp",
-      "headers": {
-        "X-API-Key": "{env:JTT_BOX_KEY_LOCAL}"
       }
     },
     "motion": {
@@ -63,6 +38,14 @@
       "url": "https://stitch.googleapis.com/mcp",
       "headers": {
         "X-Goog-Api-Key": "{env:STITCH_API_KEY}"
+      }
+    },
+    "jtt-box": {
+      "type": "remote",
+      "enabled": true,
+      "url": "https://jtt-box.jtt.cafe/api/mcp",
+      "headers": {
+        "X-API-Key": "{env:JTT_BOX_KEY_LOCAL}"
       }
     }
   }

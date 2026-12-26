@@ -15,7 +15,9 @@ fail() {
 
 run_hook() {
   local prompt="$1"
-  printf '{"user_prompt": "%s"}' "$prompt" | bash "$HOOK"
+  # [2026-11-18][feat] Issue #5142: concurrent-claude 検知は実プロセスを見るため、
+  # 既存テストの hermetic 性を保つため無効化する（本機能の試験は末尾の専用節で行う）。
+  printf '{"user_prompt": "%s"}' "$prompt" | AGENT_HUB_CONCURRENT_CLAUDE_DISABLE=1 bash "$HOOK"
 }
 
 # [2026-10-30][feat] 現在日時の1行は発火語に関係なく毎回出る。それ以外（preflight 本体）は無音のまま。
@@ -61,7 +63,7 @@ grep -q "My GBrainでsource tech-gbrain-shared を検索してから着手" <<< 
 grep -q "両方を検索" <<< "$tech_only_output" \
   && fail "純粋な障害調査プロンプトで両方案内が出てはいけない: $tech_only_output"
 
-force_output="$(printf '{"user_prompt": "ただの雑談"}' | GBRAIN_RECALL_PREFLIGHT_FORCE=1 bash "$HOOK")"
+force_output="$(printf '{"user_prompt": "ただの雑談"}' | GBRAIN_RECALL_PREFLIGHT_FORCE=1 AGENT_HUB_CONCURRENT_CLAUDE_DISABLE=1 bash "$HOOK")"
 grep -q "gbrain-recall preflight:" <<< "$force_output" || fail "FORCE時の preflight が出ない: $force_output"
 grep -q "該当キーワードなし" <<< "$force_output" || fail "FORCE時に無該当メッセージが出ない: $force_output"
 
@@ -103,6 +105,13 @@ explain_plain_output="$(run_hook "これを分かりやすくまとめて")"
 grep -q "$EXPLAIN_MSG_RE" <<< "$explain_plain_output" \
   || fail "「分かりやすく」だけの依頼で説明の案内が出ない: $explain_plain_output"
 
+# [2026-11-07][fix] 形容詞の「分かりやすい」と苦情の「わかりづらい」でも案内が出ること（以前は「分かりやすく」だけだった）
+for explain_prompt in "分かりやすいHTMLで見せて" "分かりやすい内容にして" "わかりやすいページにして" "この説明わかりづらい"; do
+  explain_adj_output="$(run_hook "$explain_prompt")"
+  grep -q "$EXPLAIN_MSG_RE" <<< "$explain_adj_output" \
+    || fail "「$explain_prompt」で説明の案内が出ない: $explain_adj_output"
+done
+
 explain_nohit_output="$(run_hook "今日の天気を教えて")"
 only_now_line "$explain_nohit_output" \
   || fail "「教えて」だけの依頼で説明の案内が出てはいけない: $explain_nohit_output"
@@ -115,5 +124,87 @@ grep -q "My GBrainでsource shintaro-gbrain と tech-gbrain-shared の両方を�
 
 grep -q "$EXPLAIN_MSG_RE" <<< "$fix_both_output" \
   && fail "既存の相談・判断プロンプトで説明の案内が意図せず出ている: $fix_both_output"
+
+# --- [2026-11-18][feat] Issue #5142: 同じ cwd の別 claude 検知（1回だけ通知・fail-open） -----
+
+CC_TMP="$(mktemp -d "${TMPDIR:-/tmp}/concurrent-claude-test.XXXXXX")"
+CC_WORK="$CC_TMP/work"
+CC_OTHER="$CC_TMP/other"
+mkdir -p "$CC_WORK" "$CC_OTHER"
+CC_TABLE="$CC_TMP/table.tsv"
+CC_CACHE="$CC_TMP/cache"
+
+run_hook_cc() {
+  # session_id・cwd・プロセス表を制御して concurrent-claude 判定だけを試す。
+  # プロセス表は hook 内の実 ps/lsof 呼出しを差し替える TSV フィクスチャ。
+  local session="$1"
+  printf '{"user_prompt": "確認して", "session_id": "%s", "cwd": "%s"}' "$session" "$CC_WORK" \
+    | AGENT_HUB_CONCURRENT_CLAUDE_TABLE="$CC_TABLE" \
+      AGENT_HUB_CONCURRENT_CLAUDE_SELF_PID=200 \
+      AGENT_HUB_CONCURRENT_CLAUDE_CACHE="$CC_CACHE" \
+      bash "$HOOK"
+}
+
+# 1) 同じ cwd に別 claude（親が違う）がいる → 知らせが出る・同じセッションでは1回だけ・別セッションにも出る
+{
+  printf '1\t0\tlaunchd\t\n'
+  printf '50\t1\tzsh\t\n'
+  printf '100\t1\tclaude\t%s\n' "$CC_WORK"
+  printf '200\t100\tbash\t\n'
+  printf '300\t50\tclaude\t%s\n' "$CC_WORK"
+} > "$CC_TABLE"
+
+cc_first="$(run_hook_cc sess-fork)"
+grep -q "concurrent-claude notice:" <<< "$cc_first" \
+  || fail "同じ cwd の別 claude がいるのに知らせが出ない: $cc_first"
+grep -q "ListAgents" <<< "$cc_first" \
+  || fail "ListAgents の案内が出ない: $cc_first"
+grep -q "SendMessage" <<< "$cc_first" \
+  || fail "SendMessage の案内が出ない: $cc_first"
+
+cc_second="$(run_hook_cc sess-fork)"
+! grep -q "concurrent-claude notice:" <<< "$cc_second" \
+  || fail "同じセッションで2回目の知らせが出てはいけない: $cc_second"
+
+cc_other_session="$(run_hook_cc sess-original)"
+grep -q "concurrent-claude notice:" <<< "$cc_other_session" \
+  || fail "別セッションには別に1回知らせが出るべき: $cc_other_session"
+
+# 2) 自分だけ（別 cwd の claude はいても関係ない）→ 出ない
+{
+  printf '1\t0\tlaunchd\t\n'
+  printf '50\t1\tzsh\t\n'
+  printf '100\t1\tclaude\t%s\n' "$CC_WORK"
+  printf '200\t100\tbash\t\n'
+  printf '600\t50\tclaude\t%s\n' "$CC_OTHER"
+} > "$CC_TABLE"
+cc_solo="$(run_hook_cc sess-solo)"
+! grep -q "concurrent-claude notice:" <<< "$cc_solo" \
+  || fail "自分だけ・別 cwd の時は出てはいけない: $cc_solo"
+
+# 3) 自分の子プロセス（サブエージェント）と、親が同じプロセスは数えない → 出ない
+{
+  printf '1\t0\tlaunchd\t\n'
+  printf '100\t1\tclaude\t%s\n' "$CC_WORK"
+  printf '200\t100\tbash\t\n'
+  printf '400\t100\tclaude\t%s\n' "$CC_WORK"
+  printf '500\t1\tclaude\t%s\n' "$CC_WORK"
+} > "$CC_TABLE"
+cc_family="$(run_hook_cc sess-family)"
+! grep -q "concurrent-claude notice:" <<< "$cc_family" \
+  || fail "サブエージェント・親が同じプロセスを数えてはいけない: $cc_family"
+
+# 4) 見張りが失敗しても発言の処理は止まらない（プロセス表が読めない → 無言で exit 0）
+cc_broken="$(printf '{"user_prompt":"確認して","session_id":"sess-broken","cwd":"%s"}' "$CC_WORK" \
+  | AGENT_HUB_CONCURRENT_CLAUDE_TABLE="$CC_TMP/missing.tsv" \
+    AGENT_HUB_CONCURRENT_CLAUDE_SELF_PID=200 \
+    AGENT_HUB_CONCURRENT_CLAUDE_CACHE="$CC_CACHE" \
+    bash "$HOOK")"
+grep -qE "$NOW_LINE_RE" <<< "$cc_broken" \
+  || fail "検知が壊れても現在日時は出るべき: $cc_broken"
+! grep -q "concurrent-claude notice:" <<< "$cc_broken" \
+  || fail "検知不能の時は出てはいけない: $cc_broken"
+
+rm -rf "$CC_TMP"
 
 echo "PASS: gbrain-recall-preflight"
