@@ -3,18 +3,23 @@
   "rules": {
     "ai-model-selection.md": {
       "asset_id": "ai-model-selection",
-      "sha256": "2d860e8fa69d1c256e5146e6a42c423240fc8c734f467dd115d872d9d349576c",
+      "sha256": "697a42663ba1829938ab8ce3580d839bbfce2ec40c1d4bf704cc0b37c79194e4",
       "source": ".claude/rules/general/ai-model-selection.md"
     },
     "ai-worker-watch.md": {
       "asset_id": "ai-worker-watch",
-      "sha256": "e6c158dbe415f8d007d4c4f8bae0f2beb5d6e9fdf0c3b541c4c525440082ba10",
+      "sha256": "614cac90a7231fade3344eb3bc35df7723a797d74a453bda298f65e51d0a510e",
       "source": ".claude/rules/general/ai-worker-watch.md"
     },
     "branch-rule.md": {
       "asset_id": "branch-rule",
-      "sha256": "9151cf3ca4f6570f493a60517acd1018feff064c63e45ff430ac99cdbbb6c374",
+      "sha256": "e1e8c2fe52da73658ed649466d7f7c4f487a4420a2030d0aa72f345d37484b67",
       "source": ".claude/rules/general/branch-rule.md"
+    },
+    "build-artifact-integrity.md": {
+      "asset_id": "build-artifact-integrity",
+      "sha256": "316fa44975eba60fbd6f80d509ba1b40a087dcb97f884d68d27f3d8d99534f91",
+      "source": ".claude/rules/general/build-artifact-integrity.md"
     },
     "claude-auto-worktree-lifecycle.md": {
       "asset_id": "claude-auto-worktree-lifecycle",
@@ -23,12 +28,12 @@
     },
     "constructive-dissent.md": {
       "asset_id": "constructive-dissent",
-      "sha256": "4b693754ae8757db82059a883c28647b1f9e9eb3c0f9b95c90c01f98d772099e",
+      "sha256": "0dfa5abc7622bd9391ac1e0c9c1316b8ac74a836a7dea3a68eaaba6ad756fc2d",
       "source": ".claude/rules/general/constructive-dissent.md"
     },
     "gbrain-recall.md": {
       "asset_id": "gbrain-recall",
-      "sha256": "77c6caf297b8d8f9f6c9bd574857be04a37c6db9bbce8ec6632182f4409c63f2",
+      "sha256": "e0831649191eb6a954f36b44ddabb49f533a92307fc5337ff118b5340968bbf7",
       "source": ".claude/rules/general/gbrain-recall.md"
     },
     "hooks-structure-rule.md": {
@@ -48,12 +53,12 @@
     },
     "mcp-key-management.md": {
       "asset_id": "mcp-key-management",
-      "sha256": "6801732b5d63c728aa465e438540a8c8f80d55e04207fd49a6f993e17ccd7a0b",
+      "sha256": "0e0fd3d8b891358a66d1aa151a22b40b1273c0b580be736af5f64eb5c7313623",
       "source": ".claude/rules/general/mcp-key-management.md"
     },
     "memory-lookups.md": {
       "asset_id": "memory-lookups",
-      "sha256": "bcb7f595b9843ab5fb75be7fce3c6c9640d0b5560c52e485c7d2f7625df4a4e2",
+      "sha256": "e844298f4bef05fb9a1a36d3f39e0fe1b4fb2b359e61ec60953643a569294dd1",
       "source": ".claude/rules/general/memory-lookups.md"
     },
     "motion-first.md": {
@@ -63,12 +68,12 @@
     },
     "plan-approval-gate.md": {
       "asset_id": "plan-approval-gate",
-      "sha256": "aa5781809cb74a3f41e1191f1f853839ce7d507768bc9ce5c57873188cac3382",
+      "sha256": "386d64918cbbe5f565cd159ad39af9bb9b564d38f986058aba23c3eaf226bf2c",
       "source": ".claude/rules/general/plan-approval-gate.md"
     },
     "plan-commitment-tracking.md": {
       "asset_id": "plan-commitment-tracking",
-      "sha256": "cd957b5336f86c1f766ae01e620d5f4cddc6158b57d3e06c99ca723a269dc585",
+      "sha256": "6be9b99cee0b42ddcdb7fc1ee4c8071fadc7b33a479d3b2637c850a4085e3809",
       "source": ".claude/rules/general/plan-commitment-tracking.md"
     },
     "reference-over-hardcode.md": {
@@ -78,12 +83,12 @@
     },
     "response-style.md": {
       "asset_id": "response-style",
-      "sha256": "8cf7a00dc2e8b12de317ee2ec682d7b32a8611b441459e34ed85b1ea83a1712e",
+      "sha256": "9aeaa50607ee88d102287051b63ecef73aee9fa452bef38d03fc8eea16e2bb91",
       "source": ".claude/rules/general/response-style.md"
     },
     "responsive-both-viewports.md": {
       "asset_id": "responsive-both-viewports",
-      "sha256": "a98414941642aced0443fe9d7b81a0e71cacf4f1acb4f8be078c0b5bc3385607",
+      "sha256": "123fbe7f5ae71cfa42901b43bd9246a9fc9e95f96b3b5393705bf50a6805c330",
       "source": ".claude/rules/general/responsive-both-viewports.md"
     },
     "settings-protection-coexistence.md": {
@@ -93,7 +98,7 @@
     },
     "sub-agent-scope-contract.md": {
       "asset_id": "sub-agent-scope-contract",
-      "sha256": "128d8e6d45a71e87a66361a76e1cff03ff8c8145bfc11a0631f1adc1917317f3",
+      "sha256": "17a49dff57a0906245c2bf294129880030384856d3749ec155ff539054f598af",
       "source": ".claude/rules/general/sub-agent-scope-contract.md"
     },
     "test-kinds-and-cheap-loop.md": {
@@ -118,12 +123,12 @@
     },
     "visual-progress-map.md": {
       "asset_id": "visual-progress-map",
-      "sha256": "cc1e3797d50eb2d8fa4dbdd228e42b7095e7be564c4f9019a3d0394b4004a908",
+      "sha256": "07e66e38864c0bf8063f08d1a9f9029b0ba79ff1b56b50d7f1135ad66b5ef98d",
       "source": ".claude/rules/general/visual-progress-map.md"
     },
     "worktree-rule.md": {
       "asset_id": "worktree-rule",
-      "sha256": "2ad49ae373ea4e802320f269594511fa03dc84e8b7a85f2c6685afb0055bcec0",
+      "sha256": "6f83b080d85272cf5e01b8057b372e59749151168b138184d4d64fa675b6d052",
       "source": ".claude/rules/general/worktree-rule.md"
     }
   },

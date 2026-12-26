@@ -212,6 +212,18 @@ check_branch_behind() {
     return 0
   fi
   git -C "$repo_root" rev-parse --verify -q refs/remotes/origin/main >/dev/null 2>&1 || return 0
+  # [2026-12-07][fix] Issue #5520: 上流が消えた枝（`%(upstream:track)` が `[gone]`）では
+  #   「聞かずに取り込んでよい」と案内しない。PR マージ後にリモート枝だけ消えた作業場所へ
+  #   意味のない合流コミットを積ませないため。upstream 未設定の新しい枝は従来どおり案内する。
+  #   判定はローカルの upstream 設定と remote-tracking ref だけを見るので fetch は増やさない。
+  local upstream track
+  upstream="$(git -C "$repo_root" for-each-ref --format='%(upstream)' "refs/heads/$branch" 2>/dev/null)" || upstream=""
+  if [ -n "$upstream" ]; then
+    track="$(git -C "$repo_root" for-each-ref --format='%(upstream:track)' "refs/heads/$branch" 2>/dev/null)" || track=""
+    if [ "$track" = "[gone]" ]; then
+      return 0
+    fi
+  fi
   n="$(git -C "$repo_root" rev-list --count HEAD..origin/main 2>/dev/null)" || return 0
   case "$n" in ''|*[!0-9]*) return 0 ;; esac
   if [ "$n" -gt 0 ]; then

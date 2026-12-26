@@ -21,6 +21,28 @@ trap 'rm -rf "$TMP_PROJECT"' EXIT
 export DELEGATION_REMINDER_CACHE_DIR="$CACHE_DIR"
 mkdir -p "$CACHE_DIR"
 
+# [2026-11-10][fix] 台帳を指定しないケースが、本体の作業場所の本物の agents.yaml を読まないようにする。
+# 背景: 伸太郎さん 2026-11-10「進めて」（Fable 5.2 向けのプロンプト見直し）。PR #5008 で本物の台帳の
+#   claude-fable を after_edits=3 にした。取り込んで本体へ届いた後、台帳を指定しないケース（下の 2〜7 など）が
+#   hook の既定パス（$HOME/business/AGENT-HUB/agents.yaml）の新しい値を読み、「1回目で出る」の期待と食い違って落ちた。
+#   守る決まり: 下の「台帳の場所は AGENT_HUB_AGENTS_YAML で差し替え、実 agents.yaml を読まない」。
+#   他案不採用: 各ケースの期待を「3回目で出る」に書き換える案は、台帳の値を変えるたびにテストが壊れるので採らない。
+#   本物の台帳の値は 12-ter のケースだけが確かめる。
+# 対応: 「1回目で出る」台帳を既定として export する。台帳を明示するケースは従来どおりその指定が勝つ。
+DEFAULT_LEDGER="$TMP_PROJECT/default-agents.yaml"
+cat > "$DEFAULT_LEDGER" <<'YAML'
+model_catalog:
+  pm_models:
+    claude-fable:
+      display_name: "Claude Fable"
+      implementation_guard:
+        tier: "strict"
+        runtime_match: "fable"
+        after_edits: 1
+        repeat_edits: 5
+YAML
+export AGENT_HUB_AGENTS_YAML="$DEFAULT_LEDGER"
+
 fail() {
   echo "FAIL: $*" >&2
   exit 1
@@ -202,6 +224,45 @@ echo "$out12c" | grep -q 'document_drafting' || fail "初回softにdelegate_prom
 out12d="$(guard_run "sess-led-opus" "claude-opus-5" "$LEDGER")"
 [ -z "$out12d" ] || fail "soft tier が4回目にも出た（セッション内1回のはず）: $out12d"
 
+# 12-bis) [2026-11-10][fix] 台帳の strict で after_edits=3 の時、1回目と2回目の編集では何も出ず、3回目に出る。
+#   文面は新しい「委譲するかをもう一度考える。1ファイル・数行の直しなら続行可」の形になっている。
+#   背景: 伸太郎さん 2026-11-10「Fable 5.2 にともなってプロンプトの修正が必要」。承認済みプランの質問 delegate は A。
+#   他案不採用: 行数で判定する仕組みの新設は、数え方の分岐を増やすだけなので不採用（回数の閾値は台帳 after_edits で足りる）。
+LEDGER3="$TMP_PROJECT/agents-after3.yaml"
+cat > "$LEDGER3" <<'YAML'
+model_catalog:
+  pm_models:
+    claude-fable:
+      display_name: "Claude Fable"
+      implementation_guard:
+        tier: "strict"
+        runtime_match: "fable"
+        after_edits: 3
+        repeat_edits: 5
+YAML
+out12e="$(guard_run "sess-led-fable3" "claude-fable-5" "$LEDGER3")"
+[ -z "$out12e" ] || fail "after_edits=3 の strict が1回目で発火した: $out12e"
+out12f="$(guard_run "sess-led-fable3" "claude-fable-5" "$LEDGER3")"
+[ -z "$out12f" ] || fail "after_edits=3 の strict が2回目で発火した: $out12f"
+out12g="$(guard_run "sess-led-fable3" "claude-fable-5" "$LEDGER3")"
+echo "$out12g" | grep -q '"decision"' || fail "after_edits=3 の strict が3回目で発火しない: $out12g"
+echo "$out12g" | grep -q '3 回になりました' || fail "文面に編集回数が出ない: $out12g"
+echo "$out12g" | grep -q '委譲するかをもう一度考えてください' || fail "新しい strict の文面が出ない: $out12g"
+echo "$out12g" | grep -q '1ファイル・数行の直しを続けているだけなら、そのまま進めて構いません' || fail "数行の直しは続行可の一文が出ない: $out12g"
+echo "$out12g" | grep -q '実装者ではありません' && fail "旧文面（実装者ではありません）が残っている: $out12g" || true
+
+# 12-ter) [2026-11-10][fix] 本物の agents.yaml（claude-fable）が after_edits=3 になっている。
+#   上の fixture は台帳の振る舞いを固定するもの。ここは本物の台帳の値（1→3 への変更）を1つだけ確かめる。
+REAL_LEDGER="$SCRIPT_DIR/../../agents.yaml"
+if [ -f "$REAL_LEDGER" ]; then
+  out12h="$(guard_run "sess-real-fable" "claude-fable-5" "$REAL_LEDGER")"
+  [ -z "$out12h" ] || fail "本物の台帳で1回目に発火した（after_edits が 3 でない）: $out12h"
+  out12i="$(guard_run "sess-real-fable" "claude-fable-5" "$REAL_LEDGER")"
+  [ -z "$out12i" ] || fail "本物の台帳で2回目に発火した: $out12i"
+  out12j="$(guard_run "sess-real-fable" "claude-fable-5" "$REAL_LEDGER")"
+  echo "$out12j" | grep -q '"decision"' || fail "本物の台帳で3回目に発火しない: $out12j"
+fi
+
 # 13) 台帳に implementation_guard が無いモデル（Terra）は対象外＝無音
 out13="$(guard_run "sess-led-terra" "gpt-5.6-terra" "$LEDGER")"
 [ -z "$out13" ] || fail "台帳で対象外のモデルが発火した: $out13"
@@ -351,5 +412,104 @@ out25="$(printf '%s' "$(payload "sess-mem" "us.anthropic.fable-5" "" "" "$TMP_PR
   | env CLAUDE_PROJECT_DIR="$TMP_PROJECT" HOME="$FAKE_HOME" AGENT_HUB_AGENTS_YAML="$TMP_PROJECT/no-such-ledger.yaml" bash "$HOOK")"
 echo "$out25" | grep -q '"decision"' || fail "auto-memory 除外のあと PM 本体の Edit が発火しない: $out25"
 [ -e "$CACHE_DIR/fable-guard-$MEM_HASH.count" ] || fail "PM 本体の Edit がカウンタへ計上されていない"
+
+# ---------------------------------------------------------------------------
+# [2026-11-16][test] Issue #5117: agent_id 付き（サブエージェント内）の呼び出しは
+# サブエージェント自身の transcript（<親transcript名>/subagents/agent-<id>.jsonl）の
+# message.model で判定する。haiku/sonnet は無音・不計上、親モデルを継いだ Fable
+# サブエージェントは従来どおり発火する。
+# 背景: Fable PM が Agent(model: haiku)＋SendMessage 再開で文書修正を委譲したところ、
+#   委譲先の編集が親 session_id のカウンタへ混入し警告が委譲先へ返った。実測（2.1.325）で
+#   サブエージェントの hook 入力は親と同じ session_id・transcript_path を持ち model は無い。
+#   transcript には api-request-shape 等の別用途 model 記録（親モデル名入り）も混ざるため、
+#   message.model だけを見る厳密抽出でないと haiku が fable と誤判定される罠がある。
+# ---------------------------------------------------------------------------
+
+SUB_TRANS_ROOT="$TMP_PROJECT/claude-projects"
+mkdir -p "$SUB_TRANS_ROOT"
+
+make_sub_transcript() {
+  # $1=session uuid（親 transcript の basename） $2=agent_id $3=サブエージェントの実モデル
+  local sess="$1" agent="$2" model="$3"
+  local dir="$SUB_TRANS_ROOT/$sess/subagents"
+  mkdir -p "$dir"
+  python3 - "$dir/agent-$agent.jsonl" "$model" <<'PY'
+import json, sys
+path, model = sys.argv[1], sys.argv[2]
+lines = [
+    {"type": "user", "isSidechain": True, "message": {"role": "user", "content": "go"}},
+    {"type": "assistant", "isSidechain": True,
+     "message": {"role": "assistant", "model": model, "content": []}},
+    # 末尾に「生成モデルではない」親モデル名入りの記録を置く罠。
+    # 緩い正規表現だとこれを拾って fable と誤判定する（message.model 以外は見ない検証）。
+    {"type": "api-request-shape", "model": "claude-fable-5-2"},
+]
+with open(path, "w") as fh:
+    for line in lines:
+        fh.write(json.dumps(line) + "\n")
+PY
+}
+
+# 26) haiku サブエージェントの Edit は無音でカウンタも増えない
+#    （末尾に親モデル名入りの非メッセージ記録があっても誤判定しない）
+SESS_SUB_HAIKU="sess-sub-haiku"
+make_sub_transcript "$SESS_SUB_HAIKU" "a0haiku001" "claude-haiku-5-5"
+SUB_HAIKU_HASH="$(session_hash "$SESS_SUB_HAIKU")"
+rm -f "$CACHE_DIR/fable-guard-$SUB_HAIKU_HASH" "$CACHE_DIR/fable-guard-$SUB_HAIKU_HASH.count"
+out26="$(printf '%s' "$(payload "$SESS_SUB_HAIKU" "" "$SUB_TRANS_ROOT/$SESS_SUB_HAIKU.jsonl" "a0haiku001")" \
+  | env CLAUDE_PROJECT_DIR="$TMP_PROJECT" AGENT_HUB_AGENTS_YAML="$TMP_PROJECT/no-such-ledger.yaml" bash "$HOOK")"
+[ -z "$out26" ] || fail "haiku サブエージェントの編集で発火した: $out26"
+[ ! -e "$CACHE_DIR/fable-guard-$SUB_HAIKU_HASH.count" ] || fail "haiku サブエージェントの編集がカウンタへ計上された"
+
+# 27) sonnet サブエージェントの Edit も無音（委譲定型の既定モデル）
+SESS_SUB_SONNET="sess-sub-sonnet"
+make_sub_transcript "$SESS_SUB_SONNET" "a0sonnet01" "claude-sonnet-5"
+SUB_SONNET_HASH="$(session_hash "$SESS_SUB_SONNET")"
+rm -f "$CACHE_DIR/fable-guard-$SUB_SONNET_HASH" "$CACHE_DIR/fable-guard-$SUB_SONNET_HASH.count"
+out27="$(printf '%s' "$(payload "$SESS_SUB_SONNET" "" "$SUB_TRANS_ROOT/$SESS_SUB_SONNET.jsonl" "a0sonnet01")" \
+  | env CLAUDE_PROJECT_DIR="$TMP_PROJECT" AGENT_HUB_AGENTS_YAML="$TMP_PROJECT/no-such-ledger.yaml" bash "$HOOK")"
+[ -z "$out27" ] || fail "sonnet サブエージェントの編集で発火した: $out27"
+[ ! -e "$CACHE_DIR/fable-guard-$SUB_SONNET_HASH.count" ] || fail "sonnet サブエージェントの編集がカウンタへ計上された"
+
+# 28) 親モデルを継いだ Fable サブエージェント（model 未指定。#2489 系）は従来どおり発火する
+SESS_SUB_FABLE="sess-sub-fable"
+make_sub_transcript "$SESS_SUB_FABLE" "a0fable001" "claude-fable-5-2"
+SUB_FABLE_HASH="$(session_hash "$SESS_SUB_FABLE")"
+rm -f "$CACHE_DIR/fable-guard-$SUB_FABLE_HASH" "$CACHE_DIR/fable-guard-$SUB_FABLE_HASH.count"
+out28="$(printf '%s' "$(payload "$SESS_SUB_FABLE" "" "$SUB_TRANS_ROOT/$SESS_SUB_FABLE.jsonl" "a0fable001")" \
+  | env CLAUDE_PROJECT_DIR="$TMP_PROJECT" AGENT_HUB_AGENTS_YAML="$TMP_PROJECT/no-such-ledger.yaml" bash "$HOOK")"
+echo "$out28" | grep -q '"decision"' || fail "Fable サブエージェントの編集で発火しない: $out28"
+[ -e "$CACHE_DIR/fable-guard-$SUB_FABLE_HASH.count" ] || fail "Fable サブエージェントの編集がカウンタへ計上されていない"
+
+# 29) サブエージェント transcript が無い/解決できない場合は無音・カウンタ不増（fail-open）
+SESS_SUB_NOFILE="sess-sub-nofile"
+NOFILE_HASH="$(session_hash "$SESS_SUB_NOFILE")"
+rm -f "$CACHE_DIR/fable-guard-$NOFILE_HASH" "$CACHE_DIR/fable-guard-$NOFILE_HASH.count"
+out29="$(printf '%s' "$(payload "$SESS_SUB_NOFILE" "" "$SUB_TRANS_ROOT/$SESS_SUB_NOFILE.jsonl" "a0missing1")" \
+  | env CLAUDE_PROJECT_DIR="$TMP_PROJECT" AGENT_HUB_AGENTS_YAML="$TMP_PROJECT/no-such-ledger.yaml" bash "$HOOK")"
+[ -z "$out29" ] || fail "サブエージェント transcript 不明で発火した: $out29"
+[ ! -e "$CACHE_DIR/fable-guard-$NOFILE_HASH.count" ] || fail "transcript 不明の呼び出しがカウンタへ計上された"
+
+# 30) transcript_path がサブエージェント自身の transcript を指す世代でも同じ判定になる
+SESS_SUB_DIRECT="sess-sub-direct"
+make_sub_transcript "$SESS_SUB_DIRECT" "a0direct01" "claude-haiku-5-5"
+out30="$(printf '%s' "$(payload "$SESS_SUB_DIRECT" "" "$SUB_TRANS_ROOT/$SESS_SUB_DIRECT/subagents/agent-a0direct01.jsonl" "a0direct01")" \
+  | env CLAUDE_PROJECT_DIR="$TMP_PROJECT" AGENT_HUB_AGENTS_YAML="$TMP_PROJECT/no-such-ledger.yaml" bash "$HOOK")"
+[ -z "$out30" ] || fail "transcript_path=subagents/agent-*.jsonl の haiku で発火した: $out30"
+
+# 31) 同一セッションで haiku サブエージェントの編集は数えず、PM 本体の Fable 編集は発火する
+SESS_MIX="sess-sub-mixed"
+make_sub_transcript "$SESS_MIX" "a0mix0001" "claude-haiku-5-5"
+MIX_HASH="$(session_hash "$SESS_MIX")"
+rm -f "$CACHE_DIR/fable-guard-$MIX_HASH" "$CACHE_DIR/fable-guard-$MIX_HASH.count"
+out31a="$(printf '%s' "$(payload "$SESS_MIX" "" "$SUB_TRANS_ROOT/$SESS_MIX.jsonl" "a0mix0001")" \
+  | env CLAUDE_PROJECT_DIR="$TMP_PROJECT" AGENT_HUB_AGENTS_YAML="$TMP_PROJECT/no-such-ledger.yaml" bash "$HOOK")"
+[ -z "$out31a" ] || fail "混在セッションで haiku 委譲先の編集が発火した: $out31a"
+out31b="$(printf '%s' "$(payload "$SESS_MIX" "us.anthropic.fable-5" "$SUB_TRANS_ROOT/$SESS_MIX.jsonl" "")" \
+  | env CLAUDE_PROJECT_DIR="$TMP_PROJECT" AGENT_HUB_AGENTS_YAML="$TMP_PROJECT/no-such-ledger.yaml" bash "$HOOK")"
+echo "$out31b" | grep -q '"decision"' || fail "混在セッションで PM 本体の Fable 編集が発火しない: $out31b"
+[ -e "$CACHE_DIR/fable-guard-$MIX_HASH.count" ] || fail "混在セッションで PM 本体の編集がカウンタへ計上されていない"
+mix_count="$(wc -c < "$CACHE_DIR/fable-guard-$MIX_HASH.count" | tr -d ' ')"
+[ "$mix_count" = "1" ] || fail "haiku 委譲先の編集が PM の累計へ混入している（count=$mix_count）"
 
 echo "PASS: fable-implementation-guard"

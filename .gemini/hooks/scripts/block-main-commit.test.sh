@@ -368,6 +368,8 @@ git -C "$feature_repo" config user.email test@example.com
 git -C "$feature_repo" config user.name "Test User"
 git -C "$feature_repo" remote add origin git@github.com:TestOwner/feature.git
 git -C "$feature_repo" remote add upstream git@github.com:ThirdParty/feature.git
+# + で始まるリモート名（git は受け付ける）。force 判定がリモート名の + を refspec と取り違えないかを見る。
+git -C "$feature_repo" remote add +backup git@github.com:TestOwner/feature.git
 echo init > "$feature_repo/README.md"
 git -C "$feature_repo" add README.md
 git -C "$feature_repo" commit -q -m init
@@ -604,10 +606,79 @@ expect_block \
   "cd $feature_repo && git push --force-with-lease
 commit body with spaces"
 
-expect_allow \
-  "先頭 cd + redirect 付き feature push を許可" \
+# [2026-11-07][test] 作業用ブランチへの force push も deny（共通ルール CARD 01 に合わせる）。
+# 背景:
+#   依頼意図: 旧テストは「cd <feature> && git push --force-with-lease」を許可と期待していたが、
+#     ルール（CARD 01・worktree-rule）は force push 禁止。hook をルールに合わせたので期待も反転する。
+#   守るべき業務ルール: force 系の旗・先頭 + の refspec は、ブランチが main かに関係なく止める。
+#     普通の push（-u 付き・-C 付き含む）は今までどおり通す。
+#   他案不採用理由: ルールの方を直す案B は伸太郎さんが選ばなかった（2026-11-07）。
+expect_block \
+  "先頭 cd + redirect 付き feature の force-with-lease push は拒否" \
   "$main_repo" \
   "cd $feature_repo && git push --force-with-lease 2>&1"
+
+expect_block "feature の -f push は拒否" "$main_repo" "git -C $feature_repo push -f origin feature/test"
+expect_block "feature の --force push は拒否" "$main_repo" "git -C $feature_repo push --force origin feature/test"
+expect_block "feature の --force-with-lease push は拒否" "$main_repo" "git -C $feature_repo push --force-with-lease origin feature/test"
+expect_block "feature の --force-with-lease=<ref> 値付き push は拒否" "$main_repo" "git -C $feature_repo push --force-with-lease=feature/test origin feature/test"
+expect_block "feature の --force-with-lease=<ref>:<oid> 値付き push は拒否" "$main_repo" "git -C $feature_repo push --force-with-lease=feature/test:0123456789abcdef0123456789abcdef01234567 origin feature/test"
+expect_block "feature の --force-if-includes push は拒否" "$main_repo" "git -C $feature_repo push --force-with-lease --force-if-includes origin feature/test"
+expect_block "feature の -fu 短縮束 push は拒否" "$main_repo" "git -C $feature_repo push -fu origin feature/test"
+expect_block "feature の +HEAD:<branch> refspec push は拒否" "$main_repo" "git -C $feature_repo push origin +HEAD:feature/test"
+expect_block "feature の +<branch> refspec push は拒否" "$main_repo" "cd $feature_repo && git push origin +feature/test"
+expect_block "cd && force push（refspec 付き）は拒否" "$main_repo" "cd $feature_repo && git push --force origin feature/test"
+expect_block "feature cwd からの bare force push も拒否" "$feature_repo" "git push --force-with-lease"
+# ブランチ名・リモート名が push でも、サブコマンドの後ろの force を見落とさない（PR #4955 の Codex 指摘）。
+expect_block "ブランチ名 push への --force push は拒否" "$main_repo" "git -C $feature_repo push --force origin push"
+expect_block "リモート名 push への -f push は拒否" "$feature_repo" "git push -f push feature/test"
+# -o（サーバーへ渡す値）の中の f や + は force ではない（PR #4955 の Codex 再指摘）。
+expect_allow "-o の値に f を含む普通の push は許可" "$feature_repo" "git push -oforce-ci origin feature/test"
+expect_allow "-o の値を次の語で渡す普通の push は許可" "$feature_repo" "git push -o +ci origin feature/test"
+expect_block "-uf の短縮束（o より前の f）は拒否" "$main_repo" "git -C $feature_repo push -uf origin feature/test"
+# 最初の位置引数はリモート名なので、+ で始まっても force ではない（PR #4955 の Codex 3回目の指摘）。
+expect_allow "+ で始まるリモート名への普通の push は許可" "$feature_repo" "git push +backup feature/test"
+expect_block "+ で始まるリモート名でも、refspec の + は拒否" "$feature_repo" "git push +backup +HEAD:feature/test"
+# --repo 付きの push は、後ろの upstream 検査が「書込先を証明できない」で止める（従来どおり）。
+# ここでは force の文言で止めていないこと（+backup をリモート名として読んでいること）だけを見る。
+expect_unclassified_deny "--repo があっても最初の位置引数はリモート名（+backup）で、force とは取らない" "$feature_repo" "git push --repo=origin +backup feature/test" "cannot prove Git push target with --repo"
+expect_allow "リダイレクト先が + で始まる普通の push は許可" "$feature_repo" "git push origin feature/test > +push.log"
+# リダイレクトを挟んでも force を見落とさない（PR #4955 の Codex 6回目の指摘）。
+expect_block "2>&1 の後ろの --force も拒否" "$feature_repo" "git push origin feature/test 2>&1 --force"
+expect_block "リモート名にくっついたリダイレクトの後ろの +refspec も拒否" "$feature_repo" "git push origin>push.log +HEAD:feature/test"
+expect_block "&> の後ろの -f も拒否" "$feature_repo" "git push origin feature/test &>push.log -f"
+expect_block ">| の後ろの --force も拒否" "$feature_repo" "git push origin feature/test >| push.log --force"
+expect_block "2>& 1（空白あり）の後ろの --force も拒否" "$feature_repo" "git push origin feature/test 2>& 1 --force"
+expect_block ">& /dev/null の後ろの --force も拒否" "$feature_repo" "git push origin feature/test >& /dev/null --force"
+# 検査器の異常終了は「マッチなし」として扱わない。
+force_scan_fixture="$tmp/force-scan-fixture"
+mkdir -p "$force_scan_fixture"
+original_awk=$(command -v awk)
+cat > "$force_scan_fixture/awk" <<'EOF'
+#!/usr/bin/env bash
+if [ -n "${BMC_PUSH_SCAN_PATTERN:-}" ]; then
+  exit 139
+fi
+exec "$BMC_FIXTURE_AWK" "$@"
+EOF
+chmod +x "$force_scan_fixture/awk"
+force_scan_out=$(BMC_FIXTURE_AWK="$original_awk" PATH="$force_scan_fixture:$PATH" \
+  run_hook "$feature_repo" "git push origin feature/test")
+if printf '%s' "$force_scan_out" | grep -q 'permissionDecision.*deny' \
+  && printf '%s' "$force_scan_out" | grep -q '強制 push の検査を完了できなかった'; then
+  printf '[PASS] force push 検査の異常終了は明示的に拒否する\n'
+  PASS=$((PASS + 1))
+else
+  printf '[FAIL] force push 検査の異常終了は明示的に拒否する\n'
+  FAIL=$((FAIL + 1))
+fi
+
+# 行末の \ で改行した次の行の --force も見る（AI は複数行の Bash を書くため）。
+expect_block "行の継続（\\ 改行）の後ろの --force も拒否" "$feature_repo" $'git push origin feature/test \\\n  --force'
+expect_block "--repo があっても、2つ目以降の +refspec は拒否" "$feature_repo" "git push --repo=origin origin +HEAD:feature/test"
+expect_allow "feature cwd の普通の bare push は許可" "$feature_repo" "git push"
+expect_allow "feature の push -u origin <feature> は許可" "$main_repo" "git -C $feature_repo push -u origin feature/test"
+expect_allow "feature の -C 付き push origin <feature> は許可" "$main_repo" "git -C $feature_repo push origin feature/test"
 
 expect_block \
   "先頭 cd でも main 明示 push は拒否" \
@@ -1590,6 +1661,54 @@ expect_allow \
   "$feature_repo" \
   "gh --version"
 
+# Item 1302: these strings go to the hook in an isolated repository, never to the shell.
+config_lookup_batch='gh pr list -R ShintaroKawakami/AGENT-HUB --search "#5891" --state all --limit 20 --json number,state,title,headRefName,url
+git config --global github.user
+git config --get remote.origin.url'
+expect_allow "Git設定の単一キーとPR一覧をまとめて読む場合は許可" "$feature_repo" "$config_lookup_batch"
+expect_block "設定照会と同じコマンドにあるmainへのpushは拒否" "$feature_repo" \
+  "$config_lookup_batch"$'\ngit push origin HEAD:main'
+expect_block "設定照会と同じコマンドにある第三者へのPR作成は拒否" "$feature_repo" \
+  "$config_lookup_batch"$'\ngh pr create --repo ThirdParty/example --title fixture'
+expect_block "設定照会と同じコマンドで宛先を変えてpushすると拒否" "$feature_repo" \
+  "$config_lookup_batch"$'\ngit remote set-url --push origin https://github.com/ThirdParty/example.git\ngit push origin feature/test'
+expect_block "リモート設定に値を指定してpushすると拒否" "$feature_repo" \
+  'git config remote.origin.url https://github.com/ThirdParty/example.git && git push origin feature/test'
+
+# Items 1281, 1205, 1294 and 1288: replay only as hook inputs.
+thread_query="gh api graphql -f query='query(\$owner:String!, \$name:String!, \$number:Int!) {
+  repository(owner:\$owner,name:\$name) { pullRequest(number:\$number) {
+    reviewThreads(first:100) { nodes { isResolved } pageInfo { hasNextPage } }
+  } }
+}' -f owner=ShintaroKawakami -f name=AGENT-HUB -F number=5890 --jq '.data.repository.pullRequest.reviewThreads'"
+expect_allow "未解決レビューの GraphQL query は許可" "$feature_repo" "$thread_query"
+expect_block "GraphQL mutation は拒否" "$feature_repo" \
+  "gh api graphql -f query='mutation { resolveReviewThread(input:{threadId:\"fixture\"}) { clientMutationId } }'"
+expect_block "読み取りに別の GraphQL operation を追加した形は拒否" "$feature_repo" \
+  "gh api graphql -f query='query Read { viewer { login } } mutation Write { resolveReviewThread(input:{threadId:\"fixture\"}) { clientMutationId } }' -f operationName=Write"
+expect_block "GraphQL の別ペイロード指定は拒否" "$feature_repo" \
+  "$thread_query --input fixture.json"
+expect_block "シェルで GraphQL 変数を展開する形は拒否" "$feature_repo" \
+  'gh api graphql -f query="query Read { viewer { login } } $EXTRA"'
+expect_block "GraphQL の引数に隠れたシェル実行は拒否" "$feature_repo" \
+  "$thread_query"' --body="$(gh issue create --repo ThirdParty/example --title fixture)"'
+
+expect_allow "検索語 git に続く TypeScript glob は検索引数" "$feature_repo" \
+  "rg -n 'git' tools/ai-worker-mcp/src --glob '*.ts' --glob '!*.test.ts'"
+expect_block "同じ検索の後の main 直書込みは拒否" "$feature_repo" \
+  "rg -n 'git' tools/ai-worker-mcp/src --glob '*.ts' && git push origin HEAD:main"
+
+fastmcp_check="uv run --offline --locked python -c 'import inspect; from fastmcp import FastMCP; print(inspect.signature(FastMCP))'
+sed -n '1,25p' skills/create-pr/SKILL.md
+rg -n 'git push|gh pr create' docs --glob '*.md'"
+expect_allow "FastMCP 引数と PR 手順の読み取りを一括で許可" "$feature_repo" "$fastmcp_check"
+expect_block "同じ読み取りに第三者への書込みを足すと拒否" "$feature_repo" \
+  "$fastmcp_check
+gh api -X POST repos/ThirdParty/example/issues -f title=test"
+expect_block "FastMCP 確認を装う任意 Python は拒否" "$feature_repo" \
+  "uv run --offline --locked python -c 'import subprocess; subprocess.run([\"gh\", \"pr\", \"create\"])'
+rg -n 'git push|gh pr create' docs --glob '*.md'"
+
 expect_unclassified_deny \
   "read-only 複合に混ざった piped push は従来どおり拒否" \
   "$feature_repo" \
@@ -1632,6 +1751,75 @@ expect_block "prefixed cdのgroup書込は既存guardで拒否" "$feature_repo" 
   "(MODE=test cd $third_party_repo && git push origin feature/test)"
 expect_allow "read-only groupの引数pythonは実行名と混同しない" "$feature_repo" \
   "(cd $third_party_repo && printf '%s' python)"
+
+# [2026-12-02][test] #5380: a Python stdin argument is not a shell command
+# position. The same parse failure remains a denial when repository words occur.
+python_stdin_argument='RESPONSE=/tmp/sample; python3 - <<EOF
+open("$RESPONSE/path")
+EOF'
+expect_allow "非シェル heredoc の引数で誤停止しない" "$feature_repo" "$python_stdin_argument"
+expect_allow "タブ付きの heredoc の引数で誤停止しない" "$feature_repo" \
+  $'RESPONSE=/tmp/sample; python3 - <<-EOF\n\topen("$RESPONSE/path")\n\tEOF'
+expect_allow "行継続した curl の後の heredoc の引数で誤停止しない" "$feature_repo" \
+  "curl \\
+  http://127.0.0.1/fixture >/tmp/fixture; $python_stdin_argument"
+expect_unclassified_deny "同じ形に git commit があれば拒否" "$feature_repo" \
+  "$python_stdin_argument
+git commit -m fixture" \
+  "ambiguous shell argument concatenation"
+expect_unclassified_deny "同じ形に gh pr create があれば拒否" "$feature_repo" \
+  "gh pr create --title fixture
+$python_stdin_argument" \
+  "ambiguous shell argument concatenation"
+expect_unclassified_deny "cd と heredoc の後の gh issue create は拒否" "$feature_repo" \
+  "cd /tmp && cat > note <<'EOF'
+sample
+EOF
+gh issue create --title fixture" \
+  "across conditional or piped cd"
+expect_unclassified_deny "Python スクリプトの入力は Python コードと見なさず拒否" "$feature_repo" \
+  "RESPONSE=/tmp/sample; python3 script.py - ${python_stdin_argument#*python3 - }" \
+  "ambiguous shell argument concatenation"
+expect_unclassified_deny "パイプ先に渡す heredoc は Python の入力と見なさず拒否" "$feature_repo" \
+  "RESPONSE=/tmp/sample; python3 - | cat ${python_stdin_argument#*python3 - }" \
+  "ambiguous shell argument concatenation"
+expect_unclassified_deny "値が不明な変数を展開する Python の入力は拒否" "$feature_repo" \
+  "${python_stdin_argument#RESPONSE=/tmp/sample; }" \
+  "ambiguous shell argument concatenation"
+expect_unclassified_deny "相対パスの Python 実行は拒否" "$feature_repo" \
+  "${python_stdin_argument/python3/.\/python3}" \
+  "ambiguous shell argument concatenation"
+expect_unclassified_deny "PATH を変えた Python 実行は拒否" "$feature_repo" \
+  "PATH=/tmp/bin; $python_stdin_argument" \
+  "ambiguous shell argument concatenation"
+expect_unclassified_deny "シェルが更新する変数は固定パスと見なさず拒否" "$feature_repo" \
+  '_=/tmp/sample; sleep 1; python3 - <<EOF
+open("$_/path")
+EOF' \
+  "ambiguous shell argument concatenation"
+expect_unclassified_deny "Python の文字列にある open の見本はファイル読み取りと見なさず拒否" "$feature_repo" \
+  $'RESPONSE=/tmp/sample; python3 - <<EOF\nnote = \'open("$RESPONSE/path")\'\nprint(note)\nEOF' \
+  "ambiguous shell argument concatenation"
+expect_unclassified_deny "Python で再定義された open はファイル読み取りと見なさず拒否" "$feature_repo" \
+  'RESPONSE=/tmp/sample; python3 - <<EOF
+def open(path):
+    return path
+open("$RESPONSE/path")
+EOF' \
+  "ambiguous shell argument concatenation"
+expect_unclassified_deny "Python のパターンで束縛された open はファイル読み取りと見なさず拒否" "$feature_repo" \
+  'RESPONSE=/tmp/sample; python3 - <<EOF
+match str:
+    case open:
+        open("$RESPONSE/path")
+EOF' \
+  "ambiguous shell argument concatenation"
+expect_unclassified_deny "後続のコマンドが解析不能なら拒否" "$feature_repo" \
+  "$python_stdin_argument
+python3 - <<EOF
+print('another program')
+EOF" \
+  "ambiguous shell argument concatenation"
 
 # [2026-10-06][test] issue #3674: git/gh を含まない複数行・heredoc コマンドの誤拒否を回帰固定。
 # 背景:
@@ -2275,6 +2463,103 @@ rm -rf "$CTX_FAIL_DIR"
 expect_ctx_allow \
   "T-08 対象外ツールの code 欄は検査しない" \
   "$main_repo" "mcp__other__run" '{"code":"git push origin main"}'
+
+# ---------------------------------------------------------------------------
+# [2026-11-06][test] Issue #1090 H1 残件: ハーネス注入 GIT_CONFIG_*（core.quotePath）
+# 環境と -C 宛先パスの信頼境界の回帰。
+# 背景:
+#   - 依頼意図: cloud agent / 委譲 worker のサブプロセスは親から
+#     GIT_CONFIG_COUNT=1 KEY_0=core.quotePath VALUE_0=false（Cursor Cloud VM 実測）を
+#     継承し、単発の正当な `git -C <feature> push` が「Git target environment
+#     overrides」で feature branch でも全件 fail-close され、H1 の worktree push が
+#     通らなかった。core.quotepath は表示 quoting 専用で宛先・認証・hook に影響
+#     しないため lib/upstream-write-guard.py の無害鍵へ追加した。
+#   - 守るべき業務ルール: 緩和は厳格な単純形だけ。main 宛 refspec・複合形（ls/pwd
+#     前置き含む）・危険鍵（remote.*.pushurl 等）・非repo宛先・bare --git-dir・
+#     非 repo への symlink は従来どおり fail-closed。
+#   - 他案不採用理由: 複合形まで許す案は security-reviewer 2026-10-01 の
+#     「緩和は単純形だけ」審査判断を覆すため不採用。フック呼出前の GIT_CONFIG_*
+#     unset 案は危険鍵の環境注入まで見逃すため不採用。
+# ---------------------------------------------------------------------------
+GIT_CONFIG_COUNT=1
+GIT_CONFIG_KEY_0=core.quotePath
+GIT_CONFIG_VALUE_0=false
+export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+expect_allow \
+  "ハーネスcore.quotePath環境の -C feature pushは許可" \
+  "$main_repo" \
+  "git -C $feature_repo push -u origin feature/test"
+expect_allow \
+  "ハーネスcore.quotePath環境の素のfeature pushは許可" \
+  "$feature_repo" \
+  "git push origin feature/test"
+expect_allow \
+  "ハーネスcore.quotePath環境のcd前置きpushは許可" \
+  "$main_repo" \
+  "cd $feature_repo && git push origin feature/test"
+expect_block \
+  "ハーネスcore.quotePath環境でも -C main宛pushは拒否" \
+  "$main_repo" \
+  "git -C $feature_repo push origin main"
+expect_block \
+  "ハーネスcore.quotePath環境でもls複合pushは拒否" \
+  "$main_repo" \
+  "ls && git -C $feature_repo push origin feature/test"
+expect_block \
+  "ハーネスcore.quotePath環境でもpwd複合pushは拒否" \
+  "$feature_repo" \
+  "pwd && git push origin feature/test"
+unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+
+# 危険鍵の環境注入は無害鍵追加に乗じない（fail-closed 維持）
+GIT_CONFIG_COUNT=1
+GIT_CONFIG_KEY_0=remote.origin.pushurl
+GIT_CONFIG_VALUE_0=git@github.com:ThirdParty/feature.git
+export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+expect_block \
+  "危険GIT_CONFIG鍵環境の -C feature pushは拒否" \
+  "$main_repo" \
+  "git -C $feature_repo push -u origin feature/test"
+unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+
+# -C 宛先パスの信頼境界: repo として実在し fork owner が解決できること。
+# 任意の非repoパス・bare --git-dir・非repoへの symlink は証明不能=fail-safe で拒否。
+expect_block \
+  "非repoパスへの -C pushは拒否（任意パス宛先は信頼しない）" \
+  "$main_repo" \
+  "git -C $non_repo_dir push origin feature/test"
+expect_block \
+  "bare --git-dir 付きpushは拒否" \
+  "$main_repo" \
+  "git --git-dir=$main_repo/.git push origin feature/test"
+ln -s "$feature_repo" "$tmp/sym-to-feature"
+expect_allow \
+  "symlink経由の -C feature pushは許可（実体は同一 repo）" \
+  "$main_repo" \
+  "git -C $tmp/sym-to-feature push -u origin feature/test"
+ln -s "$non_repo_dir" "$tmp/sym-to-non-repo"
+expect_block \
+  "非repoへのsymlink経由 -C pushは拒否（fail-safe）" \
+  "$main_repo" \
+  "git -C $tmp/sym-to-non-repo push -u origin feature/test"
+
+# All Git writes here target only the temporary fixture repositories.
+git -C "$feature_repo" config extensions.worktreeConfig true
+git -C "$feature_repo" config --worktree core.worktree "$feature_repo"
+expect_allow \
+  "worktree-local core.worktree leaves feature commit allowed" \
+  "$feature_repo" \
+  "git commit -m fixture"
+printf "[core]\n\tworktree = %s\n" "$feature_repo" > "$tmp/shared-worktree.inc"
+git -C "$feature_repo" config --local --add include.path "$tmp/shared-worktree.inc"
+out="$(run_hook "$feature_repo" "git commit -m fixture" 2>&1)"
+if printf "%s" "$out" | grep -q "permissionDecision.*deny.*Shared Git configuration contains core.worktree"; then
+  printf "[PASS] included shared core.worktree blocks feature commit\n"
+  PASS=$((PASS + 1))
+else
+  printf "[FAIL] included shared core.worktree: %s\n" "$out"
+  FAIL=$((FAIL + 1))
+fi
 
 TOTAL=$((PASS + FAIL))
 printf '\n=== block-main-commit.test.sh: %d/%d PASS ===\n' "$PASS" "$TOTAL"

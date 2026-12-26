@@ -1,18 +1,15 @@
 {
   "tool": "opencode",
-  "generated_at": "2026-11-06T06:37:43.286891+00:00",
-  "source_commit": "bebd1e2",
+  "generated_at": "2026-12-26T18:01:23.010374+00:00",
+  "source_commit": "6418e630",
   "project_root": ".",
   "mcp_source": {
     "registry": "/Users/shintaro/business/AGENT-HUB/docs/codex-mcp-registry.yaml",
     "definitions": "/Users/shintaro/business/AGENT-HUB/docs/codex-mcp-definitions.yaml",
     "project": "agentmemory",
     "enabled_mcp": [
-      "agentmemory-agentmemory",
-      "agentmemory-project-router",
       "ai-worker-mcp",
       "codebase-context-engine-agentmemory",
-      "jtt-box",
       "motion",
       "stitch"
     ],

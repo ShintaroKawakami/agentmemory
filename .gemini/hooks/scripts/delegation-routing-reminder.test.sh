@@ -752,6 +752,13 @@ done
 # 37) Codex 以外では従来どおり「三役体制」が出て、「今回の終わり」は出ない。
 claude_out="$(run_hook_env "$(payload "これを直して" "sess-claude-finish")" env AGENT_HUB_HOOK_CLIENT=claude 2>&1)"
 echo "$claude_out" | grep -q "三役体制" || fail "Test 37: Claude で「三役体制」が出ない: $claude_out"
-echo "$claude_out" | grep -q "今回の終わり" && fail "Test 37: Claude で「今回の終わり」が出てしまう: $claude_out" || true
+# [2026-11-10][fix] 新しい合図の文は委譲時の頼み文の項目として「今回の終わり」を含むため、
+#   Codex 向けの文（「今回の終わり: 返答の最初の1行」）だけを出ていない事の判定に使う。
+echo "$claude_out" | grep -q "今回の終わり: 返答の最初の1行" && fail "Test 37: Claude で Codex 向けの「今回の終わり」文が出てしまう: $claude_out" || true
+# 38) 新しい合図は費用を先に言い、本体が直接やる／委譲するの境界を出す。
+echo "$claude_out" | grep -q "委譲は高くつく道具" || fail "Test 38: 費用の説明が出ない: $claude_out"
+echo "$claude_out" | grep -q "本体が直接やる" || fail "Test 38: 「本体が直接やる」の境界が出ない: $claude_out"
+echo "$claude_out" | grep -q "1ファイル・数行" || fail "Test 38: 「1ファイル・数行」が出ない: $claude_out"
+echo "$claude_out" | grep -q "原則禁止" && fail "Test 38: 「原則禁止」が残っている: $claude_out" || true
 
 echo "PASS: delegation-routing-reminder"

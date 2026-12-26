@@ -2190,16 +2190,24 @@ class StatusPageLedgerTests(unittest.TestCase):
         self.dir.mkdir(parents=True)
         self.page = self.dir / "AGENT-HUB.html"
 
+    # 本人の番の hold 行が指す返事のボタン（2026-11-06）。
+    ASK_JS = "[{ id: 'Q1', q: '進めてよい？', opts: ['進めて', '直す'] }]"
+
     @staticmethod
-    def html(ledger_js: str | None, extra: str = "") -> str:
+    def html(ledger_js: str | None, extra: str = "", asks_js: str | None = None) -> str:
         body = "" if ledger_js is None else f"ledger: {ledger_js},\n  "
+        if asks_js is not None:
+            body = f"asks: {asks_js},\n  " + body
         return ("<html><script>\n/* ===== ここだけ ===== */\nconst D = {\n  workId: 'AGENT-HUB-x',\n  "
                 f"title: 'ページ', // 行末コメント\n  {body}detail: 'ledger: [ {{ s: \"open\" }} ]{extra}'\n}};\n"
                 "/* ===== 毎回同じ ===== */\n(function(){})();\n</script></html>")
 
     @staticmethod
-    def rows(*pairs: tuple[str, str]) -> str:
-        return "[" + ", ".join(f"{{ t: '作業', s: '{s}', who: '{w}' }}" for s, w in pairs) + "]"
+    def rows(*pairs: tuple[str, ...]) -> str:
+        def row(pair: tuple[str, ...]) -> str:
+            ask = f", ask: '{pair[2]}'" if len(pair) > 2 else ""
+            return f"{{ t: '作業', s: '{pair[0]}', who: '{pair[1]}'{ask} }}"
+        return "[" + ", ".join(row(pair) for pair in pairs) + "]"
 
     def goal(self) -> list[dict]:
         return [{"type": "user", "uuid": "g1", "message": {"content": "/goal 進める"}}]
@@ -2216,16 +2224,65 @@ class StatusPageLedgerTests(unittest.TestCase):
         empty = self.tmp / "none"
         return HOOK.should_block(entries, conversation_id="c", plans_dir=empty, state_dir=empty)
 
-    def write(self, ledger_js: str | None) -> None:
-        self.page.write_text(self.html(ledger_js), encoding="utf-8")
+    def write(self, ledger_js: str | None, asks_js: str | None = None) -> None:
+        self.page.write_text(self.html(ledger_js, asks_js=asks_js), encoding="utf-8")
 
     def test_all_done_or_hold_with_owner_passes(self) -> None:
-        self.write(self.rows(("done", ""), ("done", ""), ("hold", "伸太郎殿")))
+        self.write(self.rows(("done", ""), ("done", ""), ("hold", "伸太郎殿", "Q1")), self.ASK_JS)
         self.assertFalse(self.blocked(self.goal() + [self.wrote()]))
 
     def test_quoted_json_keys_and_trailing_comma_pass(self) -> None:
-        self.write('[{"t": "作業", "s": "done", "who": ""}, {"t": "確認", "s": "hold", "who": "伸太郎殿"},]')
+        self.write('[{"t": "作業", "s": "done", "who": ""}, {"t": "確認", "s": "hold", "who": "伸太郎殿", "ask": "Q1"},]',
+                   '[{"id": "Q1", "q": "進めてよい？", "opts": ["進めて", "直す"],},]')
         self.assertFalse(self.blocked(self.goal() + [self.wrote(tool="Write")]))
+
+    def test_owner_hold_without_button_blocks(self) -> None:
+        # 2026-11-06: 担当が本人の待ち行に返事のボタンが無いと、本人は押して返せない。
+        cases = {
+            "asks が空": (self.rows(("hold", "伸太郎殿")), "[]"),
+            "ask を指していない": (self.rows(("hold", "伸太郎殿")), self.ASK_JS),
+            "存在しない id": (self.rows(("hold", "伸太郎殿", "Q9")), self.ASK_JS),
+            "選択肢が1つ": (self.rows(("hold", "伸太郎殿", "Q1")),
+                         "[{ id: 'Q1', q: '進めてよい？', opts: ['進めて'] }]"),
+            "質問が空": (self.rows(("hold", "伸太郎殿", "Q1")),
+                       "[{ id: 'Q1', q: ' ', opts: ['進めて', '直す'] }]"),
+            "本人と書いた": (self.rows(("hold", "本人")), None),
+            "伸太郎さんと書いた": (self.rows(("hold", "伸太郎さん")), None),
+        }
+        for name, (ledger, asks) in cases.items():
+            with self.subTest(name=name):
+                self.write(ledger, asks)
+                self.assertTrue(self.blocked(self.goal() + [self.wrote()]))
+
+    def test_owner_hold_without_button_blocks_even_with_complete_tasks(self) -> None:
+        # タスク一覧が完了でも、本人が押せない待ち行のページは先に止める。
+        self.write(self.rows(("done", ""), ("hold", "伸太郎殿")), "[]")
+        entries = self.goal() + [
+            _call("list", "TaskList", {}),
+            _result("list", {"tasks": [{"id": "1", "subject": "作業", "status": "completed"}]}),
+            self.wrote(),
+        ]
+        self.assertTrue(self.blocked(entries))
+
+    def test_non_owner_hold_needs_no_button(self) -> None:
+        # 日付待ち・別プラン待ちは本人の番ではない。ボタンは要らない。
+        self.write(self.rows(("done", ""), ("hold", "日付 11/9"), ("hold", "別プラン")), "[]")
+        self.assertFalse(self.blocked(self.goal() + [self.wrote()]))
+
+    def test_block_reason_names_missing_button_and_never_dedupes(self) -> None:
+        self.write(self.rows(("done", ""), ("hold", "伸太郎殿")), "[]")
+        transcript = self.tmp / "t.jsonl"
+        _write_jsonl(transcript, self.goal() + [self.wrote()])
+        env = {HOOK.LEDGER_PLANS_ENV: str(self.tmp / "none"),
+               HOOK.LEDGER_STATE_ENV: str(self.tmp / "state")}
+        for _ in range(2):
+            with mock.patch.dict(os.environ, env):
+                code, out = _run_main({"transcript_path": str(transcript), "session_id": "sbtn"})
+            self.assertEqual(code, 0)
+            payload = json.loads(out)
+            self.assertEqual(payload["decision"], "block")
+            self.assertIn("返事のボタン", payload["reason"])
+            self.assertIn(str(self.page), payload["reason"])
 
     def test_first_judgment_with_all_done_passes_without_seen_record(self) -> None:
         # 根拠4の罠（初回判定で全 ☑ だと「見た」記録が無く止まる）を持ち込まない。
@@ -2353,6 +2410,7 @@ class StatusPageLedgerTests(unittest.TestCase):
     def test_block_reason_points_to_status_page_and_not_labels_in_chat(self) -> None:
         reason = HOOK.BLOCK_REASON
         self.assertIn("進捗ページ", reason)
+        self.assertIn("ask='<id>'", reason)                 # 本人の番の行には返事のボタン（2026-11-06）
         self.assertIn("地図と進捗ページの URL だけ", reason)
         self.assertNotIn("明示保留", reason)
         self.assertNotIn("owner", reason)
@@ -2422,12 +2480,14 @@ class Issue4137ExplicitHoldOnlyTests(unittest.TestCase):
         self.assertFalse(self.blocked(self.goal() + [self.wrote(self.md_ledger)]))
 
     def test_status_page_with_only_three_hold_kinds_passes(self) -> None:
-        reasons = ["人の操作待ち", "日付待ち", "別プラン条項"]
-        rows = "[" + ", ".join(
-            "{ t: '作業', s: 'hold', who: '伸太郎殿', note: '" + r + "' }"
-            for r in reasons) + "]"
+        # 本人の番の行は返事のボタン（ask）を持つ。日付待ち・別プランは本人以外を who に書く（2026-11-06）。
+        rows = ("[{ t: '作業', s: 'hold', who: '伸太郎殿', ask: 'Q1', note: '人の操作待ち' }, "
+                "{ t: '作業', s: 'hold', who: '日付 11/9', note: '日付待ち' }, "
+                "{ t: '作業', s: 'hold', who: '別プラン', note: '別プラン条項' }]")
+        asks = "[{ id: 'Q1', q: '実機で確かめた？', opts: ['確かめた', 'まだ'] }]"
         self.page.write_text(
-            "<html><script>\nconst D = { workId: 'x', ledger: " + rows + " };\n</script></html>",
+            "<html><script>\nconst D = { workId: 'x', asks: " + asks + ", ledger: " + rows
+            + " };\n</script></html>",
             encoding="utf-8")
         self.assertFalse(self.blocked(self.goal() + [self.wrote(self.page)]))
 

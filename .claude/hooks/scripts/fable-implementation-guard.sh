@@ -1,5 +1,11 @@
 #!/bin/bash
-# PostToolUse (Edit|Write|MultiEdit) reminder: Fable は頭脳であって実装者ではない。
+# PostToolUse (Edit|Write|MultiEdit) reminder: まとまった実装は委譲するほうが得、と編集が続いた時に知らせる。
+#
+# [2026-11-11][fix] 先頭の説明を今の動きに合わせた（動きは変えていない）。
+# 背景: 伸太郎さん 2026-11-11「作業終了。終了整理して」。2026-11-10 の Fable 5.2 向け見直し（PR #5008）で、
+#   文面は「費用を先に書く・1ファイル数行の直しは Claude の PM 役が直接やってよい」（正本:
+#   agents.yaml fable_usage_policy.small_direct_edit）に変わったが、この行は前の言い方のままだった。
+#   下の 2026-08-12 の経緯は、当時の依頼の記録なのでそのまま残す。
 #
 # [2026-08-12][feat] Fable セッションでの実装編集に対する事後リマインダー hook
 # 背景:
@@ -53,6 +59,25 @@
 #   文書の整形・反復修正は sonnet サブエージェントへ委譲する既定があることと、
 #   delegate_prompt の在り処を示す共通の1文を添える。
 #
+# [2026-11-16][fix] Issue #5117: 委譲先サブエージェントの編集を「サブエージェント自身の
+#   モデル」で判定する（haiku/sonnet は黙る、親モデルを継いだ Fable は従来どおり出す）。
+# 背景:
+#   - 観測: Fable の PM が Agent ツール（model: haiku）＋ SendMessage 再開で文書修正を
+#     委譲したところ、委譲先の Edit/Write でも本 hook が発火し `decision: block` が
+#     委譲先へ返った。カウンタは親の session_id で共有されるため、委譲先の編集回数が
+#     PM の累計へ混入した（PM 13 回 + 委譲先 30 回 + PM 5 回 = 警告「累計 48 回」で一致）。
+#   - 実測（Claude Code 2.1.325・ヘッドレス再現）: サブエージェント内の PostToolUse 入力は
+#     親と同じ session_id・transcript_path（親 transcript）を持ち、model フィールドは無い。
+#     見分けは agent_id（#4833 で導入済み）。ただし agent_id だけで exit 0 すると、
+#     モデル未指定で親モデルを継いだ Fable サブエージェント（#2489 系）の編集も黙ってしまう。
+#   - サブエージェント自身の実モデルは、親 transcript と同じ階層の
+#     <session>/subagents/agent-<agent_id>.jsonl にある message.model（最後の値）で分かる。
+#     この transcript には advisor_tool / api-request-shape 等の「生成モデルではない」
+#     model 記録も混ざるため、message.model だけを読む（緩い正規表現は誤検知する）。
+# 対応: agent_id 付き呼び出しはサブエージェント transcript（無ければ transcript_path が
+#   既に subagents/agent-*.jsonl を指す場合はそれ）から message.model を拾って通常判定へ
+#   流す。モデルが解決できなければ exit 0（fail-open）。
+#
 # [2026-11-05][fix] Issue #4833: 委譲先サブエージェントの編集と auto-memory への
 #   書き込みを PM の実装編集として数えない。
 # 背景:
@@ -67,8 +92,9 @@
 #     "Present only when the hook fires from within a subagent ... Use this field (not
 #     agent_type) to distinguish subagent calls" と明記されている。agent_type は --agent
 #     セッションの本スレッドにも載るため、サブエージェント判定には agent_id を使う。
-# 対応: stdin JSON に非空の agent_id（互換で agentId）がある呼び出しは即 exit 0。
-#   tool_input.file_path が $HOME/.claude/projects/<slug>/memory/ 配下なら数えず exit 0。
+# 対応: stdin JSON に非空の agent_id（互換で agentId）がある呼び出しはサブエージェント内の
+#   呼び出しとして扱う（判定の中身は #5117 で精緻化）。tool_input.file_path が
+#   $HOME/.claude/projects/<slug>/memory/ 配下なら数えず exit 0。
 
 set -uo pipefail
 
@@ -128,7 +154,7 @@ def main() -> None:
     session_hash = ""
     model = ""
     transcript_path = ""
-    in_subagent = ""
+    agent_id = ""
     auto_memory = ""
     if raw.strip():
         try:
@@ -151,10 +177,12 @@ def main() -> None:
                 transcript_path = _clean(tp_value)
             # [2026-11-05][fix] Issue #4833: サブエージェント内の PostToolUse には
             # agent_id が載る（agent_type は --agent 本スレッドにも載るため使わない）。
+            # [2026-11-16][fix] Issue #5117: 判定ではなく値そのものを返す
+            # （サブエージェント transcript のパス解決に使う）。
             for key in ("agent_id", "agentId"):
                 value = payload.get(key)
                 if isinstance(value, str) and value:
-                    in_subagent = "1"
+                    agent_id = _clean(value)
                     break
             tool_input = payload.get("tool_input")
             if isinstance(tool_input, dict):
@@ -168,7 +196,7 @@ def main() -> None:
     print(session_hash)
     print(model)
     print(transcript_path)
-    print(in_subagent)
+    print(agent_id)
     print(auto_memory)
 
 
@@ -193,26 +221,80 @@ fi
 SESSION_HASH=""
 MODEL=""
 TRANSCRIPT_PATH=""
-IN_SUBAGENT=""
+AGENT_ID=""
 AUTO_MEMORY=""
 {
   IFS= read -r SESSION_HASH || true
   IFS= read -r MODEL || true
   IFS= read -r TRANSCRIPT_PATH || true
-  IFS= read -r IN_SUBAGENT || true
+  IFS= read -r AGENT_ID || true
   IFS= read -r AUTO_MEMORY || true
 } <<< "$PARSED"
 
-# [2026-11-05][fix] Issue #4833: 委譲先サブエージェント内の呼び出し（agent_id 付き）と
-# auto-memory 配下への書き込みは PM の実装編集ではない。カウンタへ載せる前に抜ける
-# （マーカー・カウンタの混入と誤リマインドの両方を防ぐ）。
-if [ "$IN_SUBAGENT" = "1" ] || [ "$AUTO_MEMORY" = "1" ]; then
+# [2026-11-05][fix] Issue #4833: auto-memory 配下への書き込みは PM の実装編集ではない。
+# カウンタへ載せる前に抜ける（マーカー・カウンタの混入と誤リマインドの両方を防ぐ）。
+if [ "$AUTO_MEMORY" = "1" ]; then
   exit 0
 fi
 
-# stdin 直下に model が無ければ transcript_path の JSONL 末尾（最大200行）から拾う。
-# transcript 全体は読み込まない（tail コマンドでディスク末尾のみ走査する）。
-if [ -z "$MODEL" ] && [ -n "$TRANSCRIPT_PATH" ]; then
+if [ -n "$AGENT_ID" ]; then
+  # [2026-11-16][fix] Issue #5117: サブエージェント内の呼び出しは、サブエージェント自身の
+  #   モデルで判定する。stdin の model（あっても親セッションのもの）や親 transcript では
+  #   なく、<親transcript>/<session>/subagents/agent-<agent_id>.jsonl の message.model
+  #   （最後の値）を見る。haiku/sonnet なら台帳に合致せず黙り、親モデルを継いだ Fable
+  #   サブエージェントは従来どおり数えて出す。
+  #   agent_id はパスに使うため、想定文字（hex と - _ のみ）以外は fail-open で抜ける。
+  case "$AGENT_ID" in
+    *[!A-Za-z0-9_-]*) exit 0 ;;
+  esac
+  MODEL=""
+  if [ -n "$TRANSCRIPT_PATH" ]; then
+    SUB_TRANSCRIPT="$(dirname -- "$TRANSCRIPT_PATH")/$(basename -- "$TRANSCRIPT_PATH" .jsonl)/subagents/agent-$AGENT_ID.jsonl"
+    if [ ! -f "$SUB_TRANSCRIPT" ]; then
+      # 世代によっては transcript_path がサブエージェント自身の transcript を指す。
+      case "$TRANSCRIPT_PATH" in
+        */subagents/agent-*.jsonl) SUB_TRANSCRIPT="$TRANSCRIPT_PATH" ;;
+      esac
+    fi
+    if [ -f "$SUB_TRANSCRIPT" ]; then
+      FABLE_GUARD_EXTRACT_SUBAGENT_MODEL_PY() {
+        cat <<'PY'
+import json
+import sys
+
+
+def main() -> None:
+    # サブエージェントの実モデルは assistant メッセージの message.model。
+    # advisor_tool や api-request-shape 等の別用途 model 記録は拾わない
+    # （緩い正規表現だと親モデルの名前が混ざって誤検知する）。
+    model = ""
+    for line in sys.stdin:
+        try:
+            entry = json.loads(line)
+        except Exception:
+            continue
+        message = entry.get("message")
+        if isinstance(message, dict):
+            value = message.get("model")
+            if isinstance(value, str) and value:
+                model = value
+    print(model)
+
+
+try:
+    main()
+except Exception:
+    print("")
+PY
+      }
+      MODEL="$(tail -n 200 -- "$SUB_TRANSCRIPT" 2>/dev/null | command python3 <(FABLE_GUARD_EXTRACT_SUBAGENT_MODEL_PY) 2>/dev/null)"
+    fi
+  fi
+  # サブエージェントの実モデルが解決できなければ判定不能。fail-open で抜ける。
+  [ -n "$MODEL" ] || exit 0
+elif [ -z "$MODEL" ] && [ -n "$TRANSCRIPT_PATH" ]; then
+  # stdin 直下に model が無ければ transcript_path の JSONL 末尾（最大200行）から拾う。
+  # transcript 全体は読み込まない（tail コマンドでディスク末尾のみ走査する）。
   FABLE_GUARD_EXTRACT_MODEL_PY() {
     cat <<'PY'
 import re
@@ -449,14 +531,21 @@ fi
 # [2026-10-08][fix] Issue #1921: 「今すぐ委譲する定型プロンプト」へのポインタ。
 # 本文は agents.yaml fable_usage_policy.document_drafting.delegate_prompt が正本
 # （hook へ本文を複製しない）。strict/soft・初回/再リマインドの4文面に共通で添える。
-DOC_DELEGATE_HINT="文書（HTML・スキル本文・current.md）の整形・反復修正なら、要点を箇条書きにして sonnet サブエージェントへ委譲する既定です（定型: agents.yaml task_routing.fable_usage_policy.document_drafting.delegate_prompt）。"
+# [2026-11-10][fix]
+# 背景: 伸太郎さん 2026-11-10「Fable 5.2 にともなってプロンプトの修正が必要」。承認済みプランの質問 delegate は A。
+#   公式ガイド: 委譲を促す常設の文があると Fable 5.2 は進んで委譲し、費用が増える。費用を先に書いた説明で委譲は約3分の1減った。
+#   守る決まり: まとまった実装・並列・大量読みの委譲と、モデルの割り振り（agents.yaml）は変えない。Sol など実装禁止のモデルは従来どおり。
+#   他案不採用: 合図を消す案は、大きな実装を本体が抱えて使用量が増えるため不採用。行数で判定する仕組みの新設は、数え方の分岐を増やすだけなので不採用。
+# 対応: strict の文面を「委譲するかをもう一度考える。数行の直しなら続行可」へ変更し、DOC_DELEGATE_HINT に「数行の直しは対象外」を追記。
+#   soft の文面・編集回数の数え方・縮退時の既定（台帳が読めない時は1回目）は変更なし。
+DOC_DELEGATE_HINT="文書（HTML・スキル本文・current.md）の整形・反復修正なら（数行の直しは対象外）、要点を箇条書きにして sonnet サブエージェントへ委譲する既定です（定型: agents.yaml task_routing.fable_usage_policy.document_drafting.delegate_prompt）。"
 
 if [ "$EDITS" -eq "$GUARD_AFTER_EDITS" ]; then
   : > "$MARKER" 2>/dev/null || true
   if [ "$GUARD_TIER" = "soft" ]; then
     MSG="💡 ${GUARD_LABEL} セッションで実装編集が続いています。${GUARD_LABEL} はなるべく頭脳（設計・診断・承認判断・検証）に使いたいモデルです。まとまった実装は AI worker（agent-dispatch）または Claude サブエージェントへ委譲できないか一度検討してください（そのまま続けても構いません）。${DOC_DELEGATE_HINT}"
   else
-    MSG="⚠️ ${GUARD_LABEL} セッションで実装編集が行われました。${GUARD_LABEL} は頭脳（設計・診断・承認判断・検証）であって実装者ではありません。実装は AI worker（agent-dispatch）または Claude サブエージェントへ委譲してください（緊急時のみ利用者の明示指示で PM 直実装可）。${DOC_DELEGATE_HINT}"
+    MSG="⚠️ ${GUARD_LABEL} セッションで本体の編集が ${EDITS} 回になりました。委譲するかをもう一度考えてください。1ファイル・数行の直しを続けているだけなら、そのまま進めて構いません。それより大きい実装（複数ファイル・まとまった実装）になっているなら、AI worker（agent-dispatch）または Claude サブエージェントへ委譲してください。${DOC_DELEGATE_HINT}"
   fi
 else
   # [2026-10-08][fix] Issue #2133: 初回リマインド後も実装編集が続く場合、
@@ -468,7 +557,7 @@ else
   if [ "$GUARD_TIER" = "soft" ]; then
     MSG="💡 ${GUARD_LABEL} セッションで実装編集が続いています（このセッション累計 ${EDITS} 回）。緊急例外（利用者明示の PM 直実装）で対応中なら解除条件を確認し、収束済みなら解除を宣言して以後の作業は委譲判定（use_when/use_not_when）へ戻ってください（そのまま続けても構いません）。${DOC_DELEGATE_HINT}"
   else
-    MSG="⚠️ ${GUARD_LABEL} セッションで実装編集が続いています（このセッション累計 ${EDITS} 回）。緊急例外はタスク単位の措置です。まだ緊急なら解除条件を確認し、障害・急ぎ事由が収束していれば解除を宣言してください。解除後の新規作業は委譲判定（use_when/use_not_when）をやり直し、実装は AI worker（agent-dispatch）または Claude サブエージェントへ委譲してください。${DOC_DELEGATE_HINT}"
+    MSG="⚠️ ${GUARD_LABEL} セッションで実装編集が続いています（このセッション累計 ${EDITS} 回）。緊急例外はタスク単位の措置です。まだ緊急なら解除条件を確認し、障害・急ぎ事由が収束していれば解除を宣言してください。1ファイル・数行の直しを続けているだけなら、そのまま進めて構いません。解除後の新規作業は委譲判定（use_when/use_not_when）をやり直し、実装は AI worker（agent-dispatch）または Claude サブエージェントへ委譲してください。${DOC_DELEGATE_HINT}"
   fi
 fi
 
